@@ -618,6 +618,52 @@
         let activeTeacherMessageFilter = 'all';
         let activeTeacherObjectionFilter = 'all';
 
+        // احتساب الحضور من جلسات الحضور الفعلية، مع الإبقاء على الرصيد التاريخي القديم مرة واحدة.
+        function getStudentSessionStatusCounts(student) {
+            const counts = { present: 0, absent: 0, excused: 0, dates: new Set(), logs: [] };
+            if (!student || student.id == null) return counts;
+            const studentKey = String(student.id);
+            (appState.savedSessions || []).forEach(session => {
+                if (!session || normalizeAcademicText(session.className || session.class) !== normalizeAcademicText(student.class) ||
+                    normalizeAcademicText(session.section || '') !== normalizeAcademicText(student.section || '') ||
+                    normalizeAcademicText(session.studyType || 'صباحي') !== normalizeAcademicText(student.studyType || 'صباحي')) return;
+                const records = session.records && typeof session.records === 'object' ? session.records : {};
+                if (!Object.prototype.hasOwnProperty.call(records, studentKey) || records[studentKey] == null || records[studentKey] === '') return;
+                const status = String(records[studentKey]).trim().toLowerCase();
+                const date = String(session.date || '');
+                if (date) counts.dates.add(date);
+                if (status === 'absent' || status === 'غائب') {
+                    counts.absent++;
+                    counts.logs.push({ date, day: getDayName(date), status: 'غائب' });
+                } else if (status === 'excused' || status === 'مجاز') {
+                    counts.excused++;
+                    counts.logs.push({ date, day: getDayName(date), status: 'مجاز' });
+                } else {
+                    counts.present++;
+                }
+            });
+            return counts;
+        }
+
+        function recalculateStudentAttendanceCounts(student) {
+            if (!student || student.id == null) return;
+            const counts = getStudentSessionStatusCounts(student);
+            const oldLogs = Array.isArray(student.absenceLog) ? student.absenceLog.filter(Boolean) : [];
+            // سجلات الغياب/الإجازات القديمة التي لا تقابل جلسة محفوظة تبقى كما هي.
+            const legacyLogs = oldLogs.filter(log => !counts.dates.has(String(log.date || '')));
+            const mergedLogs = [...legacyLogs];
+            const seen = new Set(mergedLogs.map(log => `${String(log.date || '')}|${String(log.status || '')}`));
+            counts.logs.forEach(log => {
+                const key = `${String(log.date || '')}|${String(log.status || '')}`;
+                if (!seen.has(key)) { seen.add(key); mergedLogs.push(log); }
+            });
+            student.absenceLog = mergedLogs.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+            const base = Math.max(0, Number(student.attendanceBaseCount) || 0);
+            student.attendanceCount = base + counts.present;
+            student.absenceCount = legacyLogs.filter(log => log.status === 'غائب').length + counts.absent;
+            student.excusedCount = legacyLogs.filter(log => log.status === 'مجاز').length + counts.excused;
+        }
+
         function normalizeAppState() {
             if (!appState || typeof appState !== 'object') return;
             delete appState.supabaseConfig;
@@ -693,6 +739,19 @@
             appState.subjects.forEach(subject => { if (subject) subject.class = convertSchoolTerm(subject.class); });
             appState.schedule.forEach(item => { if (item) item.className = convertSchoolTerm(item.className); });
             appState.savedSessions.forEach(session => { if (session) session.className = convertSchoolTerm(session.className); });
+            // ترحيل رصيد الحضور السابق دون احتساب الجلسات المحفوظة مرتين.
+            appState.students.forEach(student => {
+                const sessionCounts = getStudentSessionStatusCounts(student);
+                if (student.attendanceBaseCount === undefined || student.attendanceBaseCount === null || !Number.isFinite(Number(student.attendanceBaseCount))) {
+                    const oldAttendance = Math.max(0, Number(student.attendanceCount) || 0);
+                    // الإصدار السابق كان يضع 14 تلقائياً للطالب الجديد ثم يضيف جلسة واحدة؛ صحّح هذا الرقم المصطنع.
+                    const wasOldDefault14 = sessionCounts.present > 0 && oldAttendance === 14 + sessionCounts.present &&
+                        !(Number(student.absenceCount) > 0) && !(Number(student.excusedCount) > 0) &&
+                        (!Array.isArray(student.absenceLog) || student.absenceLog.length === 0);
+                    student.attendanceBaseCount = wasOldDefault14 ? 0 : Math.max(0, oldAttendance - sessionCounts.present);
+                }
+                recalculateStudentAttendanceCounts(student);
+            });
             // توحيد ربط المواد القديمة: إذا كانت المادة مرتبطة بالصف فقط، تُربط بكل شعبة/دراسة موجودة لذلك الصف، دون تكرار ربط موجود مسبقاً.
             const sourceSubjects = appState.subjects.filter(subject => subject && typeof subject === 'object');
             const exactSubjectKeys = new Set(sourceSubjects.filter(subject => String(subject.section || '').trim()).map(subject =>
@@ -1067,6 +1126,54 @@
         let supabaseLocalChangesWhileUnready = false;
         let supabaseLastUpdatedAt = '';
 
+        // نسخة احتياطية ثانية عبر IndexedDB: أكثر ملاءمة للبيانات الكبيرة من الاعتماد على localStorage وحده.
+        const LOCAL_BACKUP_DB_NAME = 'smart-teacher-school-storage';
+        const LOCAL_BACKUP_STORE = 'snapshots';
+        let localBackupDbPromise = null;
+        function openLocalBackupDB() {
+            if (!window.indexedDB) return Promise.reject(new Error('IndexedDB غير متاح'));
+            if (localBackupDbPromise) return localBackupDbPromise;
+            localBackupDbPromise = new Promise((resolve, reject) => {
+                const request = window.indexedDB.open(LOCAL_BACKUP_DB_NAME, 1);
+                request.onupgradeneeded = () => {
+                    const db = request.result;
+                    if (!db.objectStoreNames.contains(LOCAL_BACKUP_STORE)) db.createObjectStore(LOCAL_BACKUP_STORE, { keyPath: 'id' });
+                };
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error || new Error('تعذر فتح التخزين المحلي الاحتياطي'));
+                request.onblocked = () => reject(new Error('تخزين البيانات مشغول في نافذة أخرى'));
+            }).catch(error => { localBackupDbPromise = null; throw error; });
+            return localBackupDbPromise;
+        }
+        async function saveIndexedBackup(snapshot) {
+            const db = await openLocalBackupDB();
+            return new Promise((resolve, reject) => {
+                const transaction = db.transaction(LOCAL_BACKUP_STORE, 'readwrite');
+                transaction.objectStore(LOCAL_BACKUP_STORE).put({ id: 'main', data: snapshot });
+                transaction.oncomplete = () => resolve(true);
+                transaction.onerror = () => reject(transaction.error || new Error('تعذر حفظ النسخة الاحتياطية'));
+                transaction.onabort = () => reject(transaction.error || new Error('أُلغي حفظ النسخة الاحتياطية'));
+            });
+        }
+        async function readIndexedBackup() {
+            try {
+                const db = await openLocalBackupDB();
+                return await new Promise((resolve, reject) => {
+                    const transaction = db.transaction(LOCAL_BACKUP_STORE, 'readonly');
+                    const request = transaction.objectStore(LOCAL_BACKUP_STORE).get('main');
+                    request.onsuccess = () => resolve(request.result && request.result.data ? request.result.data : null);
+                    request.onerror = () => reject(request.error || new Error('تعذر قراءة النسخة الاحتياطية'));
+                });
+            } catch (error) {
+                console.warn('IndexedDB backup read unavailable:', error);
+                return null;
+            }
+        }
+        function getSnapshotTimestamp(snapshot) {
+            const value = snapshot && snapshot.__localUpdatedAt ? Date.parse(snapshot.__localUpdatedAt) : 0;
+            return Number.isFinite(value) ? value : 0;
+        }
+
         function setSupabaseStatus(status, label) {
             const badge = document.getElementById('local-status-badge');
             if (!badge) return;
@@ -1142,20 +1249,24 @@
             }
         }
 
-        function queueSupabaseSave(snapshot) {
+        function queueSupabaseSave(snapshot, immediate = false) {
             if (!supabaseIsReady) {
-                // Retain edits locally made while the first cloud connection is unavailable.
+                // احتفظ بآخر تغيير محلي حتى لو لم يكتمل اتصال السحابة عند فتح التطبيق.
                 supabasePendingSnapshot = snapshot || getSafeStateSnapshot();
                 supabaseLocalChangesWhileUnready = true;
                 return;
             }
             supabasePendingSnapshot = snapshot || getSafeStateSnapshot();
             setSupabaseStatus('syncing', 'جارٍ المزامنة');
-            if (supabaseSyncTimer) clearTimeout(supabaseSyncTimer);
-            supabaseSyncTimer = setTimeout(() => {
-                supabaseSyncTimer = null;
+            if (supabaseSyncTimer) { clearTimeout(supabaseSyncTimer); supabaseSyncTimer = null; }
+            if (immediate) {
                 flushSupabaseSave();
-            }, 500);
+            } else {
+                supabaseSyncTimer = setTimeout(() => {
+                    supabaseSyncTimer = null;
+                    flushSupabaseSave();
+                }, 250);
+            }
         }
 
         async function flushSupabaseSave() {
@@ -1203,16 +1314,24 @@
                         throw new Error('سجل قاعدة البيانات موجود لكن بنية البيانات غير صالحة؛ لم يتم استبداله لحماية البيانات.');
                     }
                     supabaseLastUpdatedAt = String(rows[0].updated_at || '');
+                    const localSnapshot = getSafeStateSnapshot();
+                    const localUpdatedAt = getSnapshotTimestamp(localSnapshot);
+                    const cloudUpdatedAt = getSnapshotTimestamp(cloudState) || (Date.parse(rows[0].updated_at || '') || 0);
                     if (supabaseLocalChangesWhileUnready && supabasePendingSnapshot) {
-                        // Do not discard edits made locally while the database was unreachable.
+                        // لا تستبدل التعديلات التي حدثت أثناء تحميل السحابة.
                         supabaseIsReady = true;
                         supabaseLocalChangesWhileUnready = false;
-                        queueSupabaseSave(getSafeStateSnapshot());
+                        queueSupabaseSave(getSafeStateSnapshot(), true);
+                    } else if (localUpdatedAt > cloudUpdatedAt) {
+                        // إذا كان آخر تعديل محلي أحدث، احتفظ به وأرسل النسخة الأحدث للسحابة.
+                        supabaseIsReady = true;
+                        supabaseLocalChangesWhileUnready = false;
+                        queueSupabaseSave(localSnapshot, true);
                     } else {
                         appState = cloudState;
                         normalizeAppState();
                         cleanupExpiredStudentMessages();
-                        // Update the local cache without immediately writing back to the cloud.
+                        // حدّث النسخة المحلية من السجل الأحدث دون إنشاء تاريخ تعديل جديد.
                         persistLocalState(false);
                         supabaseIsReady = true;
                         setSupabaseStatus('connected', 'متصل بالسحابة');
@@ -1241,16 +1360,59 @@
             }
         }
 
-        function persistLocalState(syncToCloud = true) {
+        function persistLocalState(syncToCloud = true, immediate = false) {
             try {
+                if (syncToCloud) appState.__localUpdatedAt = new Date().toISOString();
                 const safeState = getSafeStateSnapshot();
-                localStorage.setItem('sp_academic_local_data', JSON.stringify(safeState));
-                if (syncToCloud) queueSupabaseSave(safeState);
+                const serialized = JSON.stringify(safeState);
+                let localStorageSaved = false;
+                try {
+                    localStorage.setItem('sp_academic_local_data', serialized);
+                    localStorageSaved = true;
+                } catch (storageError) {
+                    console.warn('localStorage save error:', storageError);
+                }
+                // يتم الحفظ في IndexedDB أيضاً، حتى لا تكون النسخة الوحيدة معرضة لمسح/إخلاء localStorage.
+                saveIndexedBackup(safeState).catch(error => console.warn('IndexedDB backup save error:', error));
+                if (!localStorageSaved && !window.indexedDB) {
+                    showToast('تعذر الحفظ على هذا الجهاز؛ صدّر نسخة احتياطية فوراً', 'error');
+                }
+                if (syncToCloud) queueSupabaseSave(safeState, immediate);
             } catch (storageError) {
-                console.warn('Local storage save error:', storageError);
-                showToast('تعذر الحفظ المحلي؛ صدّر نسخة احتياطية لتجنب فقدان البيانات', 'error');
+                console.warn('State snapshot error:', storageError);
+                showToast('تعذر تجهيز نسخة الحفظ؛ صدّر نسخة احتياطية لتجنب فقدان البيانات', 'error');
             }
         }
+
+        // عند إخفاء التطبيق أو إغلاقه، نرسل آخر نسخة للسحابة فوراً مع keepalive بالإضافة إلى النسختين المحليتين.
+        function flushStateOnPageHide() {
+            try {
+                const snapshot = getSafeStateSnapshot();
+                const serialized = JSON.stringify(snapshot);
+                try { localStorage.setItem('sp_academic_local_data', serialized); } catch (_) {}
+                saveIndexedBackup(snapshot).catch(error => console.warn('Final IndexedDB backup error:', error));
+                if (supabaseIsReady) {
+                    const body = JSON.stringify([{ id: SUPABASE_RECORD_ID, data: snapshot, updated_at: new Date().toISOString() }]);
+                    // قيود المتصفح على keepalive تقارب 64KB؛ لا نلغي مؤقت المزامنة إذا كانت النسخة أكبر.
+                    const bodySize = new Blob([body]).size;
+                    if (bodySize <= 60000) {
+                        if (supabaseSyncTimer) { clearTimeout(supabaseSyncTimer); supabaseSyncTimer = null; }
+                        fetch(`${SUPABASE_REST_ENDPOINT}?on_conflict=id`, {
+                            method: 'POST',
+                            headers: getSupabaseHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+                            body,
+                            keepalive: true
+                        }).catch(error => console.warn('Final cloud save deferred:', error));
+                    }
+                }
+            } catch (error) {
+                console.warn('Page-hide save error:', error);
+            }
+        }
+        window.addEventListener('pagehide', flushStateOnPageHide);
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') flushStateOnPageHide();
+        });
 
         window.addEventListener('online', function () {
             if (!supabaseIsReady && !supabaseIsLoading) {
@@ -1298,7 +1460,7 @@
                     delete appState.supabaseConfig;
                     delete appState.googleConfig;
                     normalizeAppState();
-                    persistLocalState();
+                    persistLocalState(true, true);
                     updateStatsBar();
                     renderContent();
                     closeModal();
@@ -1336,7 +1498,8 @@
             appState.gradeObjections = [];
             appState.schoolInfo = { name: 'مدرسة النموذجية', university: '', college: '', department: 'الإدارة', teacher: 'المدرس', subject: '', year: '', logo: '' };
             appState.subjectAssignmentSchemaVersion = 2;
-            persistLocalState();
+            appState.__localUpdatedAt = new Date().toISOString();
+            persistLocalState(true, true);
             closeModal();
             updateStatsBar();
             renderContent();
@@ -2119,15 +2282,8 @@
 
         function deleteSavedSession(sessId) {
             if (!confirm("هل أنت متأكد من رغبتك في حذف جلسة الحضور هذه نهائياً؟")) return;
-            const sessToDelete = appState.savedSessions.find(s => s.id === sessId);
-            if (sessToDelete) {
-                appState.students.forEach(st => {
-                    if (st.absenceLog) {
-                        st.absenceLog = st.absenceLog.filter(log => log.date !== sessToDelete.date);
-                    }
-                });
-            }
-            appState.savedSessions = appState.savedSessions.filter(s => s.id !== sessId);
+            appState.savedSessions = appState.savedSessions.filter(s => String(s.id) !== String(sessId));
+            appState.students.forEach(recalculateStudentAttendanceCounts);
             persistLocalState();
             showToast("تم حذف جلسة الحضور بنجاح!");
             renderContent();
@@ -2332,30 +2488,9 @@
                 appState.savedSessions.unshift(newSession);
             }
 
-            currentLoadedAttendanceStudents.forEach(st => {
-                let currentStudent = appState.students.find(s => s.id === st.id);
-                if (!currentStudent) return;
-
-                if (!currentStudent.absenceLog) currentStudent.absenceLog = [];
-                currentStudent.absenceLog = currentStudent.absenceLog.filter(log => log.date !== dateVal);
-
-                let stStatus = cleanRecords[st.id] || cleanRecords[String(st.id)] || 'present';
-
-                if (stStatus === 'absent') {
-                    currentStudent.absenceLog.push({ date: dateVal, day: dayText, status: "غائب" });
-                } else if (stStatus === 'excused') {
-                    currentStudent.absenceLog.push({ date: dateVal, day: dayText, status: "مجاز" });
-                }
-
-                let absCount = currentStudent.absenceLog.filter(l => l.status === 'غائب').length;
-                let excCount = currentStudent.absenceLog.filter(l => l.status === 'مجاز').length;
-                currentStudent.absenceCount = absCount;
-                currentStudent.excusedCount = excCount;
-                if (!currentStudent.attendanceCount) currentStudent.attendanceCount = 14;
-                if (stStatus === 'present' && !editingSessionId) {
-                    currentStudent.attendanceCount += 1;
-                }
-            });
+            // إعادة احتساب الأرقام من الجلسات المحفوظة تمنع إضافة 14 حضوراً وهمياً للطالب الجديد،
+            // كما تجعل تعديل الجلسة أو تغيير حالتها ينعكس بصورة صحيحة على واجهة الطالب.
+            appState.students.forEach(recalculateStudentAttendanceCounts);
 
             showToast("تم حفظ جلسة الحضور بنجاح وربطها مع التقارير!");
             persistLocalState();
@@ -3382,7 +3517,7 @@
                             <span>التاريخ: ${new Date().toLocaleDateString('ar-IQ')}</span>
                         </div>
                         <div class="flex gap-2">
-                            <button onclick="window.print()" class="bg-slate-900 text-amber-400 px-3 py-1.5 rounded-xl flex items-center gap-1.5 hover:bg-slate-800 font-black shadow-sm transition-all">
+                            <button onclick="handleReportPrint()" class="bg-slate-900 text-amber-400 px-3 py-1.5 rounded-xl flex items-center gap-1.5 hover:bg-slate-800 font-black shadow-sm transition-all">
                                 <i class="fa-solid fa-print"></i> 
                                 <span>طباعة / حفظ PDF</span>
                             </button>
@@ -5708,7 +5843,8 @@
                     term1Month1: "", term1Month2: "", term1Month3: "",
                     midyearMode: "direct", midyearDirect: "", midyearWritten: "", midyearOral: "", midyearMonth1: "", midyearMonth2: "",
                     term2Month1: "", term2Month2: "", term2Month3: "", finalExam: "",
-                    attendanceCount: 0, 
+                    attendanceCount: 0,
+                    attendanceBaseCount: 0,
                     absenceCount: 0,
                     excusedCount: 0,
                     absenceLog: [],
@@ -5799,7 +5935,7 @@
                         term1Month1: "", term1Month2: "", term1Month3: "",
                         midyearMode: "direct", midyearDirect: "", midyearWritten: "", midyearOral: "", midyearMonth1: "", midyearMonth2: "",
                         term2Month1: "", term2Month2: "", term2Month3: "", finalExam: "",
-                        attendanceCount: 0, absenceCount: 0, excusedCount: 0,
+                        attendanceCount: 0, attendanceBaseCount: 0, absenceCount: 0, excusedCount: 0,
                         absenceLog: [],
                         behaviorLog: []
                     });
@@ -6026,8 +6162,12 @@
                 studentPortalSubjectContext = null;
                 content = `<div class="bg-gradient-to-r from-slate-900 to-indigo-950 rounded-3xl p-4 text-white mb-3"><p class="text-[10px] text-amber-300 font-bold">أهلاً بك</p><h3 class="text-lg font-black mt-1">${escapeHtml(st.name)}</h3><p class="text-[10px] text-slate-300 mt-1">${escapeHtml(st.class)} · شعبة ${escapeHtml(st.section)} · ${escapeHtml(st.subject || 'المادة غير محددة')}</p></div><div class="space-y-3"><section class="bg-white rounded-2xl border p-3"><h4 class="font-black text-sm text-indigo-800 mb-2">درجة الفصل الأول</h4><div class="flex justify-between items-center rounded-xl bg-indigo-50 border border-indigo-100 p-3 mb-2"><span class="text-xs font-bold text-indigo-900">المعدل للفصل الأول</span><b class="text-sm text-indigo-900">${g.term1===null?'—':escapeHtml(gradeDisplay(g.term1))} / 100</b></div><div class="space-y-2">${monthly('term1')}</div></section><section class="bg-white rounded-2xl border p-3"><h4 class="font-black text-sm text-violet-800 mb-2">نصف السنة</h4><div class="flex justify-between rounded-xl bg-slate-50 border p-3"><span class="text-xs font-bold">درجة نصف السنة</span><b class="text-sm">${midValue===null?'—':escapeHtml(gradeDisplay(roundGradeResult(midValue)))}</b></div></section><section class="bg-white rounded-2xl border p-3"><h4 class="font-black text-sm text-sky-800 mb-2">درجة الفصل الثاني</h4><div class="flex justify-between items-center rounded-xl bg-sky-50 border border-sky-100 p-3 mb-2"><span class="text-xs font-bold text-sky-900">المعدل للفصل الثاني</span><b class="text-sm text-sky-900">${g.term2===null?'—':escapeHtml(gradeDisplay(g.term2))} / 100</b></div><div class="space-y-2">${monthly('term2')}</div></section><section class="bg-white rounded-2xl border border-amber-100 p-3"><h4 class="font-black text-sm text-amber-800 mb-2">السعي السنوي</h4><div class="flex justify-between items-center rounded-xl bg-amber-50 border border-amber-100 p-3"><span class="text-xs font-bold">درجة السعي</span><b class="text-sm text-amber-900">${g.annual===null?'—':escapeHtml(gradeDisplay(g.annual))} / 100</b></div></section></div>${g.exempt?'<p class="mt-3 rounded-xl bg-emerald-50 border border-emerald-100 text-emerald-800 p-3 text-sm font-black text-center">مبروك انت معفو</p>':''}`;
             } else if (activeStudentSection === 'attendance') {
-                const logs = Array.isArray(st.absenceLog)?st.absenceLog.slice().sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))):[];
-                content = `<div class="grid grid-cols-3 gap-2 mb-3"><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الحضور</p><b class="text-xl text-emerald-700">${Number(st.attendanceCount)||0}</b></div><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الغياب</p><b class="text-xl text-rose-700">${Number(st.absenceCount)||0}</b></div><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الإجازات</p><b class="text-xl text-amber-700">${Number(st.excusedCount)||0}</b></div></div><div class="bg-white rounded-2xl p-3 border border-slate-200"><h4 class="font-black text-xs mb-2">سجل الغياب والإجازات</h4>${logs.length?logs.map(log=>`<div class="flex justify-between border-b last:border-0 py-2 text-[10px]"><span>${escapeHtml(log.date||'')}</span><b class="${log.status==='مجاز'?'text-amber-700':'text-rose-700'}">${escapeHtml(log.status||'غائب')}</b></div>`).join(''):'<p class="text-xs text-slate-400 text-center py-3">لا توجد سجلات غياب مسجلة</p>'}</div>`;
+                const sessionMetrics = getReportSessionMetrics(st, 'all');
+                const attendanceMetrics = sessionMetrics.hasApplicableSessions ? sessionMetrics : getLegacyStudentAttendanceMetrics(st);
+                const logs = (sessionMetrics.hasApplicableSessions ? sessionMetrics.attendanceLogs : (Array.isArray(st.absenceLog) ? st.absenceLog : []))
+                    .filter(log => log && (log.status === 'غائب' || log.status === 'مجاز'))
+                    .slice().sort((a,b)=>String(b.date||'').localeCompare(String(a.date||'')));
+                content = `<div class="grid grid-cols-3 gap-2 mb-3"><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الحضور</p><b class="text-xl text-emerald-700">${attendanceMetrics.attendanceCount}</b></div><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الغياب</p><b class="text-xl text-rose-700">${attendanceMetrics.absentCount}</b></div><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الإجازات</p><b class="text-xl text-amber-700">${attendanceMetrics.excusedCount}</b></div></div><div class="bg-white rounded-2xl p-3 border border-slate-200"><h4 class="font-black text-xs mb-2">سجل الغياب والإجازات</h4>${logs.length?logs.map(log=>`<div class="flex justify-between border-b last:border-0 py-2 text-[10px]"><span>${escapeHtml(log.date||'')}</span><b class="${log.status==='مجاز'?'text-amber-700':'text-rose-700'}">${escapeHtml(log.status||'غائب')}</b></div>`).join(''):'<p class="text-xs text-slate-400 text-center py-3">لا توجد سجلات غياب مسجلة</p>'}</div>`;
             } else if (activeStudentSection === 'behavior') {
                 const logs = (appState.behaviorSessions || []).filter(session => Object.prototype.hasOwnProperty.call(session.records || {}, String(st.id)) && String((session.records || {})[String(st.id)] || '').trim()).map(session => ({ mark: session.records[String(st.id)], date: session.date || '', subject: session.subject || '', stage: session.className || session.class || st.class, section: session.section || st.section, studyType: session.studyType || st.studyType || 'صباحي' })).sort((a,b)=>String(b.date||'').localeCompare(String(a.date||'')));
                 const latestBehaviorMark = logs.length ? logs[0].mark : 'غير مسجل';
@@ -6484,6 +6624,146 @@
             const blob=new Blob([csv],{type:'text/csv;charset=utf-8;'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);showToast('تم تصدير التقرير بصيغة CSV');
         }
 
+        function isStandaloneIOSApp() {
+            return window.navigator.standalone === true ||
+                (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+        }
+
+        function loadScriptOnce(src, globalCheck) {
+            if (globalCheck()) return Promise.resolve();
+            return new Promise((resolve, reject) => {
+                const existing = Array.from(document.scripts).find(script => script.src === src);
+                if (existing && existing.dataset.loading === 'true') {
+                    existing.addEventListener('load', resolve, { once: true });
+                    existing.addEventListener('error', () => reject(new Error('تعذر تحميل مكتبة التصدير')), { once: true });
+                    return;
+                }
+                if (existing) existing.remove();
+                const script = document.createElement('script');
+                script.src = src;
+                script.async = true;
+                script.dataset.loading = 'true';
+                script.onload = () => { script.dataset.loading = 'false'; resolve(); };
+                script.onerror = () => { script.remove(); reject(new Error('تعذر تحميل مكتبة التصدير')); };
+                document.head.appendChild(script);
+            });
+        }
+
+        async function ensurePdfLibraries() {
+            await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js', () => typeof window.html2canvas === 'function');
+            await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js', () => Boolean(window.jspdf && window.jspdf.jsPDF));
+        }
+
+        async function exportReportToPDF() {
+            let captureHost = null;
+            try {
+                await ensurePdfLibraries();
+                if (document.fonts && document.fonts.ready) await document.fonts.ready;
+                const source = document.getElementById('modal-box');
+                if (!source) throw new Error('لا توجد صفحة تقرير مفتوحة للتصدير');
+
+                captureHost = document.createElement('div');
+                captureHost.setAttribute('dir', 'rtl');
+                captureHost.style.cssText = 'position:fixed;left:-20000px;top:0;width:794px;z-index:-1;background:#ffffff;color:#111827;direction:rtl;';
+                const pdfStyle = document.createElement('style');
+                pdfStyle.textContent = `
+                    .print-only-header,.print-body-title-block{display:block!important}
+                    .print-info-strip{display:flex!important;width:100%!important;box-sizing:border-box!important;justify-content:space-between!important;align-items:center!important;padding:6px 12px!important;margin:10px 0!important;border:1.5px solid #0f172a!important;background:#f8fafc!important;color:#0f172a!important;font-weight:700!important}
+                    .print-top-right-meta,.print-top-right-meta *{font-size:11pt!important;font-weight:700!important;line-height:1.4!important;white-space:normal!important}
+                    table{width:100%!important;border-collapse:collapse!important;font-size:10pt!important;margin-top:6px!important}
+                    th,td{border:1px solid #0f172a!important;padding:6px 8px!important;color:#111827!important}
+                    th{background:#f1f5f9!important;font-weight:700!important}
+                `;
+                captureHost.appendChild(pdfStyle);
+                const clone = source.cloneNode(true);
+                clone.style.cssText += ';width:794px;max-width:none;max-height:none;height:auto;overflow:visible;transform:none;box-shadow:none;border:0;border-radius:0;background:#fff;margin:0;padding:24px;';
+                clone.querySelectorAll('.no-print,.print-hidden-control,.modal-footer-btns,button,input,select,textarea').forEach(node => node.remove());
+                clone.querySelectorAll('.print-only-header,.print-body-title-block').forEach(node => { node.style.display = 'block'; });
+                const clonedBody = clone.querySelector('#modal-body');
+                if (clonedBody) clonedBody.style.cssText += ';height:auto;max-height:none;overflow:visible;padding:0;';
+                clone.querySelectorAll('table').forEach(table => {
+                    table.style.width = '100%';
+                    table.style.borderCollapse = 'collapse';
+                });
+                captureHost.appendChild(clone);
+                document.body.appendChild(captureHost);
+
+                const canvas = await window.html2canvas(clone, {
+                    scale: 1.6,
+                    backgroundColor: '#ffffff',
+                    useCORS: true,
+                    allowTaint: false,
+                    logging: false,
+                    width: 794,
+                    windowWidth: 794,
+                    scrollX: 0,
+                    scrollY: 0
+                });
+                if (!canvas.width || !canvas.height) throw new Error('تعذر تجهيز صورة التقرير');
+
+                const { jsPDF } = window.jspdf;
+                const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4', compress: true });
+                const pageWidth = 210;
+                const pageHeight = 297;
+                const margin = 8;
+                const contentWidth = pageWidth - margin * 2;
+                const contentHeight = pageHeight - margin * 2;
+                const sliceHeight = Math.max(1, Math.floor(canvas.width * contentHeight / contentWidth));
+                let pageIndex = 0;
+                for (let y = 0; y < canvas.height; y += sliceHeight) {
+                    const partHeight = Math.min(sliceHeight, canvas.height - y);
+                    const pageCanvas = document.createElement('canvas');
+                    pageCanvas.width = canvas.width;
+                    pageCanvas.height = partHeight;
+                    const context = pageCanvas.getContext('2d');
+                    context.fillStyle = '#ffffff';
+                    context.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
+                    context.drawImage(canvas, 0, y, canvas.width, partHeight, 0, 0, canvas.width, partHeight);
+                    const imageData = pageCanvas.toDataURL('image/jpeg', 0.92);
+                    const renderedHeight = partHeight * contentWidth / canvas.width;
+                    if (pageIndex > 0) pdf.addPage();
+                    pdf.addImage(imageData, 'JPEG', margin, margin, contentWidth, renderedHeight, undefined, 'FAST');
+                    pageCanvas.width = 1;
+                    pageCanvas.height = 1;
+                    pageIndex++;
+                }
+
+                const filename = `school_report_${new Date().toISOString().slice(0, 10)}.pdf`;
+                const blob = pdf.output('blob');
+                const file = new File([blob], filename, { type: 'application/pdf' });
+                if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+                    await navigator.share({ files: [file], title: 'تقرير المنظومة المدرسية' });
+                    showToast('تم إنشاء ملف PDF وفتح قائمة المشاركة');
+                } else {
+                    const url = URL.createObjectURL(blob);
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.download = filename;
+                    link.style.display = 'none';
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                    setTimeout(() => URL.revokeObjectURL(url), 60000);
+                    showToast('تم إنشاء ملف PDF');
+                }
+            } catch (error) {
+                console.error('PDF export error:', error);
+                if (error && error.name === 'AbortError') return;
+                showToast('تعذر إنشاء PDF داخل التطبيق؛ تحقق من الاتصال بالإنترنت ثم أعد المحاولة', 'error');
+            } finally {
+                if (captureHost && captureHost.parentNode) captureHost.remove();
+            }
+        }
+
+        function handleReportPrint() {
+            // وضع الاختصار (Standalone) في iOS لا يتعامل دائماً مع window.print؛ لذلك ننشئ PDF مباشرة.
+            if (isStandaloneIOSApp()) {
+                exportReportToPDF();
+                return;
+            }
+            window.print();
+        }
+
         function showToast(msg, type = "success") {
             const toast = document.getElementById('toast');
             document.getElementById('toast-msg').innerText = msg;
@@ -6496,19 +6776,27 @@
         }
 
         window.onload = async function() {
+            const localCandidates = [];
             try {
                 const cached = localStorage.getItem('sp_academic_local_data');
                 if (cached) {
                     const parsed = JSON.parse(cached);
-                    if (parsed && parsed.students) {
-                        appState = parsed;
-                        delete appState.supabaseConfig;
-                        delete appState.googleConfig;
-                        normalizeAppState();
-                    }
+                    if (parsed && Array.isArray(parsed.students) && Array.isArray(parsed.classes)) localCandidates.push(parsed);
                 }
             } catch(e) {
                 console.warn('Local storage cache read error:', e);
+            }
+            const indexedSnapshot = await readIndexedBackup();
+            if (indexedSnapshot && Array.isArray(indexedSnapshot.students) && Array.isArray(indexedSnapshot.classes)) localCandidates.push(indexedSnapshot);
+            if (localCandidates.length) {
+                localCandidates.sort((a, b) => getSnapshotTimestamp(b) - getSnapshotTimestamp(a));
+                appState = localCandidates[0];
+                delete appState.supabaseConfig;
+                delete appState.googleConfig;
+                // ترحيل النسخ القديمة التي لم تكن تحمل وقت آخر تعديل: اعتبر نسخة هذا الجهاز مرجعاً
+                // أولياً حتى لا تستبدلها نسخة سحابية قديمة بسبب فشل المزامنة في الإصدار السابق.
+                if (!getSnapshotTimestamp(appState)) appState.__localUpdatedAt = new Date().toISOString();
+                normalizeAppState();
             }
 
             normalizeAppState();
