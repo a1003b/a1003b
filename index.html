@@ -20,10 +20,6 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <!-- Google Fonts (Cairo) -->
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
-    <!-- Firebase compat SDK: يبقي بقية ملف HTML الكلاسيكي كما هو -->
-    <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/13.4.0/firebase-database-compat.js"></script>
     <script>
         tailwind.config = {
             theme: {
@@ -670,7 +666,7 @@
 
         function normalizeAppState() {
             if (!appState || typeof appState !== 'object') return;
-            delete appState['supabase' + 'Config'];
+            delete appState.supabaseConfig;
             delete appState.googleConfig;
             appState.schoolInfo = {
                 name: "مدرسة النموذجية", university: "", college: "", department: "الإدارة",
@@ -1113,47 +1109,31 @@
             return inp ? inp.value.trim().toLowerCase() : '';
         }
 
-        // --- Firebase Realtime Database + local backup ---
-        // يستخدم هذا الملف databaseURL المرفق من المستخدم، مع تقسيم البيانات إلى أجزاء صغيرة.
-        // مفتاح Web API ليس كلمة مرور؛ يجب حماية البيانات عبر Authentication وقواعد Realtime Database.
-        const FIREBASE_CONFIG = {
-            apiKey: "AIzaSyBxMajeyrfLshPI4n_SnO2H2R_q-C-GwIA",
-            authDomain: "university-smart-system-52921.firebaseapp.com",
-            databaseURL: "https://university-smart-system-52921-default-rtdb.firebaseio.com",
-            projectId: "university-smart-system-52921",
-            storageBucket: "university-smart-system-52921.firebasestorage.app",
-            messagingSenderId: "250475984912",
-            appId: "1:250475984912:web:7c65dabcfaa0bd88d3b295",
-            measurementId: "G-5F9M6K03QX"
-        };
-        const FIREBASE_COLLECTION = 'school_system_data';
-        // 300 KiB لكل جزء لتبقى القيمة النصية صغيرة وبعيدة عن حدود الكتابة.
-        const FIREBASE_CHUNK_BYTES = 300 * 1024;
-        const FIREBASE_BATCH_BYTES = 5 * 1024 * 1024; // أقل من حد كتابة SDK البالغ 16 MiB مع هامش أمان.
+        // --- Cloudflare Worker + D1 / R2 Cloud Database Connection (Supports > 100MB) ---
+        // ضع رابط الـ Cloudflare Worker الخاص بك هنا بعد إنشائه (مثال: https://school-db-api.your-subdomain.workers.dev)
+        const CLOUDFLARE_WORKER_URL = 'https://schooldb.ly4918934.workers.dev';
+        // رمز حماية اختياري (يجب أن يطابق API_SECRET في إعدادات Worker لحماية البيانات)
+        const CLOUDFLARE_API_SECRET = 'smart-teacher-secret-2026';
+        const CLOUDFLARE_RECORD_ID = 'school-system-main';
 
-        let firebaseApp = null;
-        let firebaseAuth = null;
-        let firebaseDb = null;
-        let firebaseIsReady = false;
-        let firebaseIsLoading = false;
-        let firebaseSyncRunning = false;
-        let firebaseSyncTimer = null;
-        let firebasePendingSnapshot = null;
-        let firebaseLocalChangesWhileUnready = false;
-        let firebaseLastUpdatedAt = '';
-        let firebaseManifest = null;
-        // المفتاح: اسم خاصية الحالة + رقم الجزء. القيمة: نص الجزء ومعرّف مستنده السحابي.
-        let firebaseChunkCache = new Map();
+        let cloudIsReady = false;
+        let cloudIsLoading = false;
+        let cloudSyncRunning = false;
+        let cloudSyncTimer = null;
+        let cloudPendingSnapshot = null;
+        let cloudLocalChangesWhileUnready = false;
+        let cloudLastUpdatedAt = '';
+        let cloudStorageInfo = { backend: 'Cloudflare', totalBytes: 0, limitLabel: 'حتى 5 GB مجاناً (D1) / 10 GB (R2)' };
 
-        function isFirebaseConfigured() {
-            const required = ['apiKey', 'authDomain', 'databaseURL', 'projectId', 'appId'];
-            return required.every(key => {
-                const value = String(FIREBASE_CONFIG[key] || '').trim();
-                return value && !value.includes('YOUR_') && !value.includes('ضع_');
-            });
+        function isCloudflareConfigured() {
+            return Boolean(
+                CLOUDFLARE_WORKER_URL &&
+                CLOUDFLARE_WORKER_URL.startsWith('http') &&
+                !CLOUDFLARE_WORKER_URL.includes('YOUR-WORKER-SUBDOMAIN')
+            );
         }
 
-        // نسخة احتياطية ثانية عبر IndexedDB حتى لا نعتمد على سعة localStorage الصغيرة.
+        // نسخة احتياطية ثانية عبر IndexedDB: تتحمل أحجاماً كبيرة تتجاوز 100 ميغابايت محلياً على الجهاز
         const LOCAL_BACKUP_DB_NAME = 'smart-teacher-school-storage';
         const LOCAL_BACKUP_STORE = 'snapshots';
         let localBackupDbPromise = null;
@@ -1201,7 +1181,7 @@
             return Number.isFinite(value) ? value : 0;
         }
 
-        function setFirebaseStatus(status, label) {
+        function setCloudStatus(status, label) {
             const badge = document.getElementById('local-status-badge');
             if (!badge) return;
             const dot = badge.querySelector('span');
@@ -1215,397 +1195,234 @@
             if (status === 'syncing' || status === 'loading') {
                 badge.classList.add('bg-amber-500/15', 'border-amber-500/30', 'text-amber-200');
                 if (dot) dot.classList.add('bg-amber-300');
-            } else if (status === 'error' || status === 'offline') {
+            } else if (status === 'error' || status === 'offline' || status === 'unconfigured') {
                 badge.classList.add('bg-rose-500/15', 'border-rose-500/30', 'text-rose-200');
                 if (dot) dot.classList.add('bg-rose-300');
             } else {
                 badge.classList.add('bg-emerald-500/15', 'border-emerald-500/30', 'text-emerald-300');
                 if (dot) dot.classList.add('bg-emerald-400');
             }
-            if (text) text.textContent = label || (status === 'connected' ? 'متصل بفايربيس' : 'حفظ محلي');
-            badge.title = status === 'error' || status === 'offline'
-                ? 'تعذر الاتصال بفايربيس؛ البيانات الحالية محفوظة محلياً.'
-                : 'حالة الاتصال بقاعدة بيانات Firebase Realtime Database';
+            if (text) text.textContent = label || (status === 'connected' ? 'متصل بـ Cloudflare' : 'حفظ محلي');
+            badge.title = status === 'unconfigured'
+                ? 'تم إلغاء القاعدة السابقة؛ أضف رابط Cloudflare Worker في الكود لتفعيل المزامنة السحابية.'
+                : (status === 'error' || status === 'offline'
+                    ? 'تعذر الاتصال بقاعدة بيانات Cloudflare؛ البيانات الحالية محفوظة محلياً.'
+                    : 'حالة الاتصال بقاعدة بيانات Cloudflare السحابية');
         }
 
         function getSafeStateSnapshot() {
             ensureStudentLoginCodes();
             cleanupExpiredStudentMessages();
             const safeState = JSON.parse(JSON.stringify(appState));
-            delete safeState['supabase' + 'Config'];
+            delete safeState.supabaseConfig;
             delete safeState.googleConfig;
             return safeState;
         }
 
-        function getFirebaseDataKeys(snapshot) {
-            return Object.keys(snapshot || {}).filter(key =>
-                !key.startsWith('__') && key !== ['supabase', 'Config'].join('') && key !== 'googleConfig'
-            ).sort();
-        }
-
-        function getFirebaseSafeKey(key) {
-            return String(key).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80) || 'data';
-        }
-
-        // تقسيم النص وفق حدود UTF-8 حتى لا ينكسر حرف عربي عند حد الجزء.
-        function splitFirebaseText(text) {
-            const encoder = new TextEncoder();
-            const decoder = new TextDecoder('utf-8');
-            const bytes = encoder.encode(String(text));
-            const parts = [];
-            let start = 0;
-            while (start < bytes.length) {
-                let end = Math.min(start + FIREBASE_CHUNK_BYTES, bytes.length);
-                if (end < bytes.length) {
-                    while (end > start && (bytes[end] & 0xC0) === 0x80) end--;
-                }
-                if (end <= start) throw new Error('تعذر تقسيم بيانات Firebase إلى أجزاء صالحة.');
-                parts.push(decoder.decode(bytes.subarray(start, end)));
-                start = end;
+        function getCloudflareHeaders(extraHeaders = {}) {
+            const headers = {
+                'Content-Type': 'application/json',
+                ...extraHeaders
+            };
+            if (CLOUDFLARE_API_SECRET) {
+                headers['X-API-Secret'] = CLOUDFLARE_API_SECRET;
             }
-            return parts.length ? parts : [''];
+            return headers;
         }
 
-        function getFirebaseManifestRef() {
-            if (!firebaseDb) throw new Error('Firebase غير مهيأ بعد.');
-            return firebaseDb.ref(`${FIREBASE_COLLECTION}/manifest`);
-        }
+        // تقسيم البيانات الكبيرة (أكثر من 100 ميكا) تلقائياً إلى أجزاء 800KB لتجاوز حد حجم صف SQLite/D1 (1MB) بسهولة
+        const CLOUD_CHUNK_SIZE = 800 * 1024; // 800 KB لكل جزء
 
-        async function readFirebaseManifest() {
-            const snapshot = await getFirebaseManifestRef().once('value');
-            return snapshot.exists() ? snapshot.val() : null;
-        }
-
-        function rebuildFirebaseChunkCacheFromLocal(snapshot, manifest) {
-            const nextCache = new Map();
-            const descriptors = (manifest && manifest.keys) || {};
-            getFirebaseDataKeys(snapshot).forEach(key => {
-                const serialized = JSON.stringify(snapshot[key]);
-                const parts = splitFirebaseText(serialized);
-                const remoteParts = descriptors[key] && Array.isArray(descriptors[key].chunks) ? descriptors[key].chunks : [];
-                if (remoteParts.length !== parts.length) return;
-                parts.forEach((payload, index) => {
-                    if (remoteParts[index] && remoteParts[index].id) {
-                        nextCache.set(`${key}::${index}`, { payload, id: remoteParts[index].id });
-                    }
-                });
+        async function readCloudflareRecord() {
+            if (!isCloudflareConfigured()) {
+                throw new Error('لم يتم ضبط رابط CLOUDFLARE_WORKER_URL بعد');
+            }
+            const baseUrl = CLOUDFLARE_WORKER_URL.replace(/\/+$/, '');
+            const response = await fetch(`${baseUrl}/state?id=${encodeURIComponent(CLOUDFLARE_RECORD_ID)}`, {
+                method: 'GET',
+                headers: getCloudflareHeaders({ Accept: 'application/json' }),
+                cache: 'no-store'
             });
-            firebaseChunkCache = nextCache;
+            if (response.status === 404) {
+                return null;
+            }
+            if (!response.ok) {
+                const detail = await response.text().catch(() => '');
+                throw new Error(`Cloudflare read failed (${response.status}): ${detail || response.statusText}`);
+            }
+            return response.json();
         }
 
-        async function readFirebaseStateFromManifest(manifest) {
-            if (!manifest || !manifest.keys || typeof manifest.keys !== 'object') {
-                throw new Error('فهرس بيانات Firebase غير صالح؛ لم يتم استبدال البيانات المحلية.');
+        async function writeCloudflareRecord(snapshot) {
+            if (!isCloudflareConfigured()) {
+                throw new Error('لم يتم ضبط رابط CLOUDFLARE_WORKER_URL بعد');
             }
-            const state = {};
-            const nextCache = new Map();
-            const allDescriptors = manifest.keys;
-            for (const key of Object.keys(allDescriptors)) {
-                const chunks = Array.isArray(allDescriptors[key].chunks) ? allDescriptors[key].chunks : [];
-                const textParts = [];
-                for (let offset = 0; offset < chunks.length; offset += 20) {
-                    const group = chunks.slice(offset, offset + 20);
-                    const snapshots = await Promise.all(group.map(item =>
-                        firebaseDb.ref(`${FIREBASE_COLLECTION}/${String(item.id || '')}`).once('value')
-                    ));
-                    snapshots.forEach((doc, index) => {
-                        const chunkData = doc.val();
-                        if (!doc.exists() || !chunkData || typeof chunkData.payload !== 'string') {
-                            throw new Error(`جزء مفقود من بيانات Firebase: ${key} #${offset + index + 1}`);
-                        }
-                        const payload = chunkData.payload;
-                        textParts.push(payload);
-                        nextCache.set(`${key}::${offset + index}`, { payload, id: group[index].id });
-                    });
-                }
-                try {
-                    state[key] = JSON.parse(textParts.join(''));
-                } catch (error) {
-                    throw new Error(`تعذر فك بيانات القسم ${key} من Firebase: ${error.message}`);
-                }
-            }
-            if (!Array.isArray(state.students) || !Array.isArray(state.classes)) {
-                throw new Error('بيانات Firebase لا تحتوي على قائمة الصفوف والطلبة بالشكل المتوقع؛ حُفظت البيانات المحلية دون تغيير.');
-            }
-            state.__localUpdatedAt = String(manifest.localUpdatedAt || manifest.updatedAt || new Date().toISOString());
-            state.__firebaseRevision = Number(manifest.revision) || 0;
-            firebaseChunkCache = nextCache;
-            return state;
-        }
+            const baseUrl = CLOUDFLARE_WORKER_URL.replace(/\/+$/, '');
+            const serialized = JSON.stringify(snapshot);
+            const totalBytes = getStorageByteLength(serialized);
+            const updatedAt = new Date().toISOString();
 
-        // Realtime Database يقبل multi-location update؛ نقسم الرفع إلى دفعات أقل من 5 MiB
-        // وهي أقل من حد كتابة SDK (16 MiB) وتمنع إرسال كتلة واحدة ضخمة.
-        async function commitFirebaseWrites(operations) {
-            let index = 0;
-            while (index < operations.length) {
-                const updates = {};
-                let usedBytes = 0;
-                let count = 0;
-                while (index < operations.length && count < 400) {
-                    const op = operations[index];
-                    const opBytes = Math.max(1024, Number(op.bytes) || 0);
-                    if (count > 0 && usedBytes + opBytes > FIREBASE_BATCH_BYTES) break;
-                    updates[op.id] = op.data;
-                    usedBytes += opBytes;
-                    count++;
-                    index++;
-                }
-                await firebaseDb.ref(FIREBASE_COLLECTION).update(updates);
-                // حد الكتابة المجمع في Realtime Database يقارب 64 MiB/min؛ نباعد دفعات الرفع الكبيرة.
-                if (index < operations.length) await new Promise(resolve => setTimeout(resolve, 5500));
+            // تقسيم النص إلى أجزاء آمنة (800KB للجزء) لدعم قواعد بيانات تتجاوز 100 ميغابايت على Cloudflare D1 مجاناً
+            const chunks = [];
+            for (let i = 0; i < serialized.length; i += CLOUD_CHUNK_SIZE) {
+                chunks.push(serialized.slice(i, i + CLOUD_CHUNK_SIZE));
             }
-        }
+            if (chunks.length === 0) chunks.push('{}');
 
-        async function deleteFirebaseDocuments(ids) {
-            for (let offset = 0; offset < ids.length; offset += 400) {
-                const updates = {};
-                ids.slice(offset, offset + 400).forEach(id => { updates[id] = null; });
-                await firebaseDb.ref(FIREBASE_COLLECTION).update(updates);
-            }
-        }
-
-        async function writeFirebaseRecord(snapshot) {
-            const oldManifest = firebaseManifest || await readFirebaseManifest();
-            const nextRevision = Math.max(0, Number(oldManifest && oldManifest.revision) || 0) + 1;
-            const uploadToken = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-            const nextKeys = {};
-            const writeOperations = [];
-            const createdIds = [];
-            const oldIds = [];
-            const oldKeys = (oldManifest && oldManifest.keys) || {};
-            let totalBytes = 0;
-
-            try {
-                for (const key of getFirebaseDataKeys(snapshot)) {
-                    const serialized = JSON.stringify(snapshot[key]);
-                    const parts = splitFirebaseText(serialized);
-                    const oldChunks = oldKeys[key] && Array.isArray(oldKeys[key].chunks) ? oldKeys[key].chunks : [];
-                    const nextChunks = [];
-                    for (let index = 0; index < parts.length; index++) {
-                        const payload = parts[index];
-                        const cached = firebaseChunkCache.get(`${key}::${index}`);
-                        const oldDescriptor = oldChunks[index];
-                        const payloadBytes = new TextEncoder().encode(payload).length;
-                        totalBytes += payloadBytes;
-                        if (oldDescriptor && oldDescriptor.id && cached && cached.payload === payload && cached.id === oldDescriptor.id) {
-                            nextChunks.push({ id: oldDescriptor.id, bytes: payloadBytes });
-                        } else {
-                            const id = `c_${nextRevision}_${uploadToken}_${getFirebaseSafeKey(key)}_${index}`;
-                            createdIds.push(id);
-                            writeOperations.push({
-                                id,
-                                bytes: payloadBytes + 2048,
-                                data: { key, index, payload, revision: nextRevision }
-                            });
-                            nextChunks.push({ id, bytes: payloadBytes });
-                        }
-                    }
-                    nextKeys[key] = { chunks: nextChunks };
-                    oldChunks.forEach(item => { if (item && item.id) oldIds.push(item.id); });
-                }
-                Object.keys(oldKeys).forEach(key => {
-                    if (!Object.prototype.hasOwnProperty.call(nextKeys, key)) {
-                        (oldKeys[key].chunks || []).forEach(item => { if (item && item.id) oldIds.push(item.id); });
-                    }
+            for (let idx = 0; idx < chunks.length; idx++) {
+                const res = await fetch(`${baseUrl}/chunk`, {
+                    method: 'POST',
+                    headers: getCloudflareHeaders(),
+                    body: JSON.stringify({
+                        id: CLOUDFLARE_RECORD_ID,
+                        chunkIndex: idx,
+                        totalChunks: chunks.length,
+                        payload: chunks[idx],
+                        updated_at: updatedAt
+                    })
                 });
-
-                // تُرفع الأجزاء أولاً. لا يتغير الفهرس الرئيسي إلا بعد نجاح رفع جميع الأجزاء.
-                await commitFirebaseWrites(writeOperations);
-                const updatedAt = new Date().toISOString();
-                const nextManifest = {
-                    schemaVersion: 1,
-                    revision: nextRevision,
-                    updatedAt,
-                    localUpdatedAt: String(snapshot.__localUpdatedAt || updatedAt),
-                    totalBytes,
-                    keys: nextKeys
-                };
-                await getFirebaseManifestRef().set(nextManifest);
-                firebaseManifest = nextManifest;
-                firebaseLastUpdatedAt = updatedAt;
-
-                const nextCache = new Map();
-                getFirebaseDataKeys(snapshot).forEach(key => {
-                    const parts = splitFirebaseText(JSON.stringify(snapshot[key]));
-                    parts.forEach((payload, index) => {
-                        const descriptor = nextKeys[key].chunks[index];
-                        nextCache.set(`${key}::${index}`, { payload, id: descriptor.id });
-                    });
-                });
-                firebaseChunkCache = nextCache;
-
-                const retainedIds = new Set();
-                Object.values(nextKeys).forEach(entry => (entry.chunks || []).forEach(item => retainedIds.add(item.id)));
-                const staleIds = [...new Set(oldIds)].filter(id => !retainedIds.has(id));
-                if (staleIds.length) {
-                    try { await deleteFirebaseDocuments(staleIds); }
-                    catch (cleanupError) { console.warn('Firebase old chunk cleanup deferred:', cleanupError); }
+                if (!res.ok) {
+                    const detail = await res.text().catch(() => '');
+                    throw new Error(`Cloudflare chunk ${idx + 1}/${chunks.length} failed (${res.status}): ${detail || res.statusText}`);
                 }
-                return nextManifest;
-            } catch (error) {
-                // في حال فشل رفع الأجزاء قبل تحديث الفهرس، احذف الأجزاء الجديدة غير المستخدمة.
-                if (createdIds.length) {
-                    try { await deleteFirebaseDocuments(createdIds); }
-                    catch (cleanupError) { console.warn('Firebase temporary chunk cleanup failed:', cleanupError); }
-                }
-                throw error;
             }
+
+            // تثبيت النسخة وحذف أي أجزاء قديمة زائدة
+            const commitRes = await fetch(`${baseUrl}/commit`, {
+                method: 'POST',
+                headers: getCloudflareHeaders(),
+                body: JSON.stringify({
+                    id: CLOUDFLARE_RECORD_ID,
+                    totalChunks: chunks.length,
+                    totalBytes: totalBytes,
+                    updated_at: updatedAt
+                })
+            });
+            if (!commitRes.ok) {
+                const detail = await commitRes.text().catch(() => '');
+                throw new Error(`Cloudflare commit failed (${commitRes.status}): ${detail || commitRes.statusText}`);
+            }
+            cloudStorageInfo.totalBytes = totalBytes;
         }
 
-        function queueFirebaseSave(snapshot, immediate = false) {
-            if (!firebaseIsReady) {
-                firebasePendingSnapshot = snapshot || getSafeStateSnapshot();
-                firebaseLocalChangesWhileUnready = true;
+        function queueCloudSave(snapshot, immediate = false) {
+            if (!isCloudflareConfigured()) {
+                setCloudStatus('unconfigured', 'محفوظ محلياً');
                 return;
             }
-            firebasePendingSnapshot = snapshot || getSafeStateSnapshot();
-            setFirebaseStatus('syncing', 'جارٍ المزامنة مع فايربيس');
-            if (firebaseSyncTimer) { clearTimeout(firebaseSyncTimer); firebaseSyncTimer = null; }
+            if (!cloudIsReady) {
+                cloudPendingSnapshot = snapshot || getSafeStateSnapshot();
+                cloudLocalChangesWhileUnready = true;
+                return;
+            }
+            cloudPendingSnapshot = snapshot || getSafeStateSnapshot();
+            setCloudStatus('syncing', 'جارٍ المزامنة');
+            if (cloudSyncTimer) { clearTimeout(cloudSyncTimer); cloudSyncTimer = null; }
             if (immediate) {
-                flushFirebaseSave();
+                flushCloudSave();
             } else {
-                firebaseSyncTimer = setTimeout(() => {
-                    firebaseSyncTimer = null;
-                    flushFirebaseSave();
+                cloudSyncTimer = setTimeout(() => {
+                    cloudSyncTimer = null;
+                    flushCloudSave();
                 }, 350);
             }
         }
 
-        async function flushFirebaseSave() {
-            if (firebaseSyncRunning || !firebaseIsReady || !firebasePendingSnapshot) return;
-            const snapshot = firebasePendingSnapshot;
-            firebasePendingSnapshot = null;
-            firebaseSyncRunning = true;
+        async function flushCloudSave() {
+            if (cloudSyncRunning || !cloudIsReady || !cloudPendingSnapshot) return;
+            const snapshot = cloudPendingSnapshot;
+            cloudPendingSnapshot = null;
+            cloudSyncRunning = true;
             let saveFailed = false;
             try {
-                const manifest = await writeFirebaseRecord(snapshot);
-                snapshot.__firebaseRevision = manifest.revision;
-                firebaseLastUpdatedAt = manifest.updatedAt;
-                const currentTimestamp = getSnapshotTimestamp(appState);
-                if (!firebasePendingSnapshot && currentTimestamp === getSnapshotTimestamp(snapshot)) {
-                    appState.__firebaseRevision = manifest.revision;
-                    persistLocalState(false);
+                await writeCloudflareRecord(snapshot);
+                cloudLastUpdatedAt = new Date().toISOString();
+                if (cloudPendingSnapshot) {
+                    setCloudStatus('syncing', 'جارٍ المزامنة');
+                } else {
+                    setCloudStatus('connected', 'تمت المزامنة');
                 }
-                if (firebasePendingSnapshot) setFirebaseStatus('syncing', 'جارٍ مزامنة التعديلات الجديدة');
-                else setFirebaseStatus('connected', 'تمت المزامنة مع فايربيس');
             } catch (error) {
                 saveFailed = true;
-                console.error('Firebase save error:', error);
-                if (!firebasePendingSnapshot) firebasePendingSnapshot = snapshot;
-                setFirebaseStatus('error', 'تعذر الحفظ في فايربيس');
+                console.error('Cloudflare save error:', error);
+                if (!cloudPendingSnapshot) cloudPendingSnapshot = snapshot;
+                setCloudStatus('error', 'تعذر الحفظ السحابي');
             } finally {
-                firebaseSyncRunning = false;
-                if (firebasePendingSnapshot && firebaseIsReady && !firebaseSyncTimer) {
-                    const queuedIsNewer = getSnapshotTimestamp(firebasePendingSnapshot) > getSnapshotTimestamp(snapshot);
-                    if (!saveFailed || queuedIsNewer) firebaseSyncTimer = setTimeout(() => {
-                        firebaseSyncTimer = null;
-                        flushFirebaseSave();
-                    }, saveFailed ? 1200 : 350);
+                cloudSyncRunning = false;
+                if (cloudPendingSnapshot && cloudIsReady && !cloudSyncTimer) {
+                    const queuedIsNewer = JSON.stringify(cloudPendingSnapshot) !== JSON.stringify(snapshot);
+                    if (!saveFailed || queuedIsNewer) cloudSyncTimer = setTimeout(() => {
+                        cloudSyncTimer = null;
+                        flushCloudSave();
+                    }, saveFailed ? 1500 : 350);
                 }
             }
         }
 
-        function getFirebaseErrorLabel(error) {
-            const code = String(error && error.code || '').toLowerCase();
-            const message = String(error && error.message || error || '').toLowerCase();
-            if (code.includes('auth/operation-not-allowed') || message.includes('operation-not-allowed')) return 'فعّل Anonymous';
-            if (code.includes('auth/unauthorized-domain') || message.includes('unauthorized-domain')) return 'أضف نطاق الموقع';
-            if (message.includes('file://') || message.includes('https أو localhost')) return 'شغّل عبر HTTPS';
-            if (message.includes('permission_denied') || message.includes('permission denied') || code.includes('permission-denied')) return 'راجع قواعد قاعدة البيانات';
-            if (message.includes('network') || message.includes('offline') || message.includes('failed to fetch')) return 'تحقق من الإنترنت';
-            if (message.includes('database') && (message.includes('not found') || message.includes('does not exist'))) return 'أنشئ Realtime Database';
-            return 'فشل اتصال Firebase؛ التفاصيل عند تمرير المؤشر';
-        }
-
-        async function initializeFirebaseConnection() {
-            if (firebaseIsLoading) return;
-            firebaseIsLoading = true;
-            setFirebaseStatus('loading', 'جاري الاتصال بفايربيس');
+        async function initializeCloudflareConnection() {
+            if (!isCloudflareConfigured()) {
+                cloudIsReady = false;
+                cloudIsLoading = false;
+                setCloudStatus('unconfigured', 'محفوظ محلياً');
+                return;
+            }
+            if (cloudIsLoading) return;
+            cloudIsLoading = true;
+            setCloudStatus('loading', 'جاري تحميل البيانات');
             try {
-                if (!isFirebaseConfigured()) {
-                    throw new Error('أكمل إعداد FIREBASE_CONFIG داخل ملف HTML أولاً.');
-                }
-                if (window.location && window.location.protocol === 'file:') {
-                    throw new Error('شغّل المنظومة من رابط HTTPS أو localhost، ولا تفتح ملف HTML مباشرة؛ Firebase Authentication يحتاج نطاقاً صالحاً.');
-                }
-                if (!window.firebase || !window.firebase.initializeApp || !window.firebase.database) {
-                    throw new Error('تعذر تحميل مكتبات Firebase Realtime Database من CDN؛ تحقق من الاتصال بالإنترنت.');
-                }
-                if (!firebase.apps.length) firebaseApp = firebase.initializeApp(FIREBASE_CONFIG);
-                else firebaseApp = firebase.app();
-                firebaseAuth = firebase.auth();
-                firebaseDb = firebase.database();
-                if (!firebaseAuth.currentUser) await firebaseAuth.signInAnonymously();
-
-                const manifest = await readFirebaseManifest();
-                const localSnapshot = getSafeStateSnapshot();
-                const localUpdatedAt = getSnapshotTimestamp(localSnapshot);
-                if (manifest) {
-                    const cloudUpdatedAt = Date.parse(manifest.localUpdatedAt || manifest.updatedAt || '') || 0;
-                    const localRevision = Number(localSnapshot.__firebaseRevision) || 0;
-                    const cloudRevision = Number(manifest.revision) || 0;
-                    const localMatchesCloud = !firebaseLocalChangesWhileUnready && !firebasePendingSnapshot && localRevision === cloudRevision && localUpdatedAt > 0 && localUpdatedAt === cloudUpdatedAt;
-
-                    if (localMatchesCloud) {
-                        // إذا كانت النسخة المحلية هي نفس إصدار السحابة، لا نعيد تنزيل مئات الأجزاء.
-                        firebaseManifest = manifest;
-                        rebuildFirebaseChunkCacheFromLocal(localSnapshot, manifest);
-                        firebaseLastUpdatedAt = String(manifest.updatedAt || '');
-                        firebaseIsReady = true;
-                        setFirebaseStatus('connected', 'متصل بفايربيس');
+                const result = await readCloudflareRecord();
+                if (result && result.data) {
+                    const cloudState = typeof result.data === 'string' ? JSON.parse(result.data) : result.data;
+                    if (!cloudState || typeof cloudState !== 'object' || !Array.isArray(cloudState.students) || !Array.isArray(cloudState.classes)) {
+                        throw new Error('سجل Cloudflare موجود لكن بنية البيانات غير صالحة؛ لم يتم استبداله لحماية البيانات.');
+                    }
+                    cloudLastUpdatedAt = String(result.updated_at || '');
+                    if (result.totalBytes) cloudStorageInfo.totalBytes = Number(result.totalBytes) || 0;
+                    const localSnapshot = getSafeStateSnapshot();
+                    const localUpdatedAt = getSnapshotTimestamp(localSnapshot);
+                    const cloudUpdatedAt = getSnapshotTimestamp(cloudState) || (Date.parse(result.updated_at || '') || 0);
+                    if (cloudLocalChangesWhileUnready && cloudPendingSnapshot) {
+                        cloudIsReady = true;
+                        cloudLocalChangesWhileUnready = false;
+                        queueCloudSave(getSafeStateSnapshot(), true);
+                    } else if (localUpdatedAt > cloudUpdatedAt) {
+                        cloudIsReady = true;
+                        cloudLocalChangesWhileUnready = false;
+                        queueCloudSave(localSnapshot, true);
                     } else {
-                        const cloudState = await readFirebaseStateFromManifest(manifest);
-                        if ((firebaseLocalChangesWhileUnready && firebasePendingSnapshot) || localUpdatedAt > cloudUpdatedAt) {
-                            firebaseManifest = manifest;
-                            firebaseLastUpdatedAt = String(manifest.updatedAt || '');
-                            firebaseIsReady = true;
-                            firebaseLocalChangesWhileUnready = false;
-                            queueFirebaseSave(getSafeStateSnapshot(), true);
-                        } else {
-                            appState = cloudState;
-                            normalizeAppState();
-                            cleanupExpiredStudentMessages();
-                            firebaseManifest = manifest;
-                            firebaseLastUpdatedAt = String(manifest.updatedAt || '');
-                            firebaseIsReady = true;
-                            persistLocalState(false);
-                            setFirebaseStatus('connected', 'تم تحميل بيانات فايربيس');
-                        }
+                        appState = cloudState;
+                        normalizeAppState();
+                        cleanupExpiredStudentMessages();
+                        persistLocalState(false);
+                        cloudIsReady = true;
+                        setCloudStatus('connected', 'متصل بـ Cloudflare');
                     }
                 } else {
-                    // أول تشغيل: ارفع البيانات المحلية الحالية إلى Firebase ولا تستبدلها ببيانات فارغة.
-                    const initialSnapshot = firebasePendingSnapshot || localSnapshot;
-                    const createdManifest = await writeFirebaseRecord(initialSnapshot);
-                    appState.__firebaseRevision = createdManifest.revision;
-                    firebaseIsReady = true;
-                    firebaseLocalChangesWhileUnready = false;
-                    firebasePendingSnapshot = null;
-                    persistLocalState(false);
-                    setFirebaseStatus('connected', 'تم رفع البيانات المحلية إلى فايربيس');
+                    const initialSnapshot = getSafeStateSnapshot();
+                    await writeCloudflareRecord(initialSnapshot);
+                    cloudIsReady = true;
+                    cloudLastUpdatedAt = new Date().toISOString();
+                    if (cloudPendingSnapshot) {
+                        cloudLocalChangesWhileUnready = false;
+                        queueCloudSave(getSafeStateSnapshot());
+                    } else {
+                        persistLocalState(false);
+                        setCloudStatus('connected', 'تم ربط Cloudflare');
+                    }
                 }
                 updateStatsBar();
             } catch (error) {
-                firebaseIsReady = false;
-                console.error('Firebase connection error:', error);
-                const message = error && error.message ? error.message : 'تعذر الاتصال بفايربيس';
-                const code = error && error.code ? String(error.code) : 'بدون رمز خطأ';
-                const hint = getFirebaseErrorLabel(error);
-                setFirebaseStatus('offline', isFirebaseConfigured() ? hint : 'أكمل إعداد فايربيس');
-                const badge = document.getElementById('local-status-badge');
-                if (badge) badge.title = `سبب فشل Firebase: ${code} — ${message}`;
-                console.error('تفاصيل تشخيص Firebase:', { code, message, hint, projectId: FIREBASE_CONFIG.projectId, databaseURL: FIREBASE_CONFIG.databaseURL });
-                showToast(`تعذر ربط Firebase: ${hint}`, 'error');
+                cloudIsReady = false;
+                console.error('Cloudflare connection error:', error);
+                setCloudStatus('offline', 'محفوظ محلياً');
             } finally {
-                firebaseIsLoading = false;
+                cloudIsLoading = false;
             }
         }
 
         function persistLocalState(syncToCloud = true, immediate = false) {
             try {
-                if (syncToCloud) {
-                    const previousTimestamp = getSnapshotTimestamp(appState);
-                    appState.__localUpdatedAt = new Date(Math.max(Date.now(), previousTimestamp + 1)).toISOString();
-                }
+                if (syncToCloud) appState.__localUpdatedAt = new Date().toISOString();
                 const safeState = getSafeStateSnapshot();
                 const serialized = JSON.stringify(safeState);
                 let localStorageSaved = false;
@@ -1613,29 +1430,48 @@
                     localStorage.setItem('sp_academic_local_data', serialized);
                     localStorageSaved = true;
                 } catch (storageError) {
-                    console.warn('localStorage save error (IndexedDB will be used):', storageError);
+                    // إذا تجاوزت البيانات 5MB (حد localStorage)، نعتمد على IndexedDB + Cloudflare تلقائياً دون أي خطأ
+                    console.warn('localStorage capacity limit reached, using IndexedDB & Cloudflare:', storageError);
                 }
+                // الحفظ في IndexedDB يدعم مئات الميغابايت محلياً
                 saveIndexedBackup(safeState).catch(error => console.warn('IndexedDB backup save error:', error));
                 if (!localStorageSaved && !window.indexedDB) {
                     showToast('تعذر الحفظ على هذا الجهاز؛ صدّر نسخة احتياطية فوراً', 'error');
                 }
-                if (syncToCloud) queueFirebaseSave(safeState, immediate);
+                if (syncToCloud) queueCloudSave(safeState, immediate);
             } catch (storageError) {
                 console.warn('State snapshot error:', storageError);
                 showToast('تعذر تجهيز نسخة الحفظ؛ صدّر نسخة احتياطية لتجنب فقدان البيانات', 'error');
             }
         }
 
-        // عند إخفاء التطبيق، احفظ النسخة المحلية واطلب تفريغ المزامنة المعلقة.
         function flushStateOnPageHide() {
             try {
                 const snapshot = getSafeStateSnapshot();
                 const serialized = JSON.stringify(snapshot);
                 try { localStorage.setItem('sp_academic_local_data', serialized); } catch (_) {}
                 saveIndexedBackup(snapshot).catch(error => console.warn('Final IndexedDB backup error:', error));
-                if (firebaseIsReady && firebasePendingSnapshot) {
-                    if (firebaseSyncTimer) { clearTimeout(firebaseSyncTimer); firebaseSyncTimer = null; }
-                    flushFirebaseSave().catch(error => console.warn('Final Firebase save deferred:', error));
+                if (cloudIsReady && isCloudflareConfigured()) {
+                    const baseUrl = CLOUDFLARE_WORKER_URL.replace(/\/+$/, '');
+                    const updatedAt = new Date().toISOString();
+                    const body = JSON.stringify({
+                        id: CLOUDFLARE_RECORD_ID,
+                        chunkIndex: 0,
+                        totalChunks: 1,
+                        payload: serialized,
+                        updated_at: updatedAt,
+                        autoCommit: true
+                    });
+                    const bodySize = new Blob([body]).size;
+                    if (bodySize <= 60000) {
+                        if (cloudSyncTimer) { clearTimeout(cloudSyncTimer); cloudSyncTimer = null; }
+                        fetch(`${baseUrl}/chunk`, {
+                            method: 'POST',
+                            headers: getCloudflareHeaders(),
+                            body,
+                            keepalive: true
+                        }).catch(error => console.warn('Final cloud save deferred:', error));
+                    }
                 }
             } catch (error) {
                 console.warn('Page-hide save error:', error);
@@ -1647,20 +1483,19 @@
         });
 
         window.addEventListener('online', function () {
-            if (!firebaseIsReady && !firebaseIsLoading) {
-                // افحص الفهرس السحابي أولاً، ثم ارفع التعديلات المحلية الأحدث إن وجدت.
-                initializeFirebaseConnection();
-            } else if (firebaseIsReady && firebasePendingSnapshot && !firebaseSyncTimer) {
-                firebaseSyncTimer = setTimeout(() => {
-                    firebaseSyncTimer = null;
-                    flushFirebaseSave();
+            if (!cloudIsReady && !cloudIsLoading && isCloudflareConfigured()) {
+                initializeCloudflareConnection();
+            } else if (cloudIsReady && cloudPendingSnapshot && !cloudSyncTimer) {
+                cloudSyncTimer = setTimeout(() => {
+                    cloudSyncTimer = null;
+                    flushCloudSave();
                 }, 100);
             }
         });
 
         function downloadLocalBackupJSON() {
             const safeState = JSON.parse(JSON.stringify(appState));
-            delete safeState['supabase' + 'Config'];
+            delete safeState.supabaseConfig;
             delete safeState.googleConfig;
             const blob = new Blob([JSON.stringify(safeState, null, 2)], { type: 'application/json;charset=utf-8' });
             const url = URL.createObjectURL(blob);
@@ -1689,7 +1524,7 @@
                         return;
                     }
                     appState = restored;
-                    delete appState['supabase' + 'Config'];
+                    delete appState.supabaseConfig;
                     delete appState.googleConfig;
                     normalizeAppState();
                     persistLocalState(true, true);
@@ -5190,16 +5025,16 @@
             bodyEl.innerHTML = `<div class="space-y-3">
                 <div class="rounded-3xl bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 text-white p-4 relative overflow-hidden">
                     <div class="absolute -left-3 -bottom-5 text-7xl opacity-10"><i class="fa-solid fa-database"></i></div>
-                    <div class="relative flex items-center gap-3"><span class="w-12 h-12 rounded-2xl bg-amber-400/15 text-amber-300 flex items-center justify-center text-xl"><i class="fa-solid fa-chart-pie"></i></span><div><h3 class="font-black text-sm">بيانات التخزين</h3><p class="text-[10px] text-slate-300 mt-1">قياس حجم بيانات المنظومة المحفوظة حالياً</p></div></div>
+                    <div class="relative flex items-center gap-3"><span class="w-12 h-12 rounded-2xl bg-amber-400/15 text-amber-300 flex items-center justify-center text-xl"><i class="fa-solid fa-chart-pie"></i></span><div><h3 class="font-black text-sm">بيانات التخزين (Cloudflare)</h3><p class="text-[10px] text-slate-300 mt-1">قياس حجم بيانات المنظومة المحفوظة محلياً وعلى سحابة Cloudflare</p></div></div>
                 </div>
                 <div class="grid grid-cols-2 gap-2">
                     <div class="rounded-2xl border border-sky-100 bg-sky-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-sky-700 flex items-center justify-center mb-2"><i class="fa-solid fa-hard-drive"></i></span><p class="text-[9px] text-sky-800 font-bold">بيانات النظام المحفوظة محلياً</p><strong id="data-usage-local" class="block text-xs text-slate-900 mt-1">${formatStorageSize(localSize)}</strong></div>
-                    <div class="rounded-2xl border border-violet-100 bg-violet-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-violet-700 flex items-center justify-center mb-2"><i class="fa-solid fa-cloud"></i></span><p class="text-[9px] text-violet-800 font-bold">حجم بيانات النظام السحابية</p><strong id="data-usage-cloud" class="block text-xs text-slate-900 mt-1">جارٍ التحقق...</strong></div>
+                    <div class="rounded-2xl border border-violet-100 bg-violet-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-violet-700 flex items-center justify-center mb-2"><i class="fa-solid fa-cloud"></i></span><p class="text-[9px] text-violet-800 font-bold">حجم بيانات Cloudflare السحابية</p><strong id="data-usage-cloud" class="block text-xs text-slate-900 mt-1">جارٍ التحقق...</strong></div>
                     <div class="rounded-2xl border border-emerald-100 bg-emerald-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-emerald-700 flex items-center justify-center mb-2"><i class="fa-solid fa-database"></i></span><p class="text-[9px] text-emerald-800 font-bold">حجم بيانات المنظومة الحالية بصيغة JSON</p><strong id="data-usage-state" class="block text-xs text-slate-900 mt-1">${formatStorageSize(stateSize)}</strong></div>
-                    <div class="rounded-2xl border border-amber-100 bg-amber-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-amber-700 flex items-center justify-center mb-2"><i class="fa-solid fa-boxes-stacked"></i></span><p class="text-[9px] text-amber-800 font-bold">إجمالي التخزين المحلي لهذا الموقع</p><strong id="data-usage-total-local" class="block text-xs text-slate-900 mt-1">${formatStorageSize(totalLocalSize)}</strong></div>
+                    <div class="rounded-2xl border border-amber-100 bg-amber-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-amber-700 flex items-center justify-center mb-2"><i class="fa-solid fa-boxes-stacked"></i></span><p class="text-[9px] text-amber-800 font-bold">سعة الخطة السحابية المجانية</p><strong class="block text-xs text-slate-900 mt-1">5 GB (D1) / 10 GB (R2)</strong></div>
                 </div>
-                <div class="rounded-2xl border border-slate-200 bg-white p-3"><div class="flex items-center justify-between gap-2"><b class="text-[10px] text-slate-800">حالة قراءة بيانات Firebase</b><span id="data-usage-cloud-status" class="text-[9px] text-slate-500">جارٍ الاتصال بفايربيس...</span></div><p id="data-usage-cloud-updated" class="text-[9px] text-slate-400 mt-2">يتم قياس حجم سجل بيانات هذا النظام فقط.</p><button type="button" onclick="refreshCloudDataUsage()" class="mt-3 w-full bg-slate-900 text-amber-400 rounded-xl py-2.5 text-[10px] font-black"><i class="fa-solid fa-rotate ml-1"></i>تحديث بيانات التخزين السحابي</button></div>
-                <p class="text-[9px] leading-relaxed text-slate-500">الأحجام المعروضة تقيس بيانات المنظومة نفسها فقط، ولا تمثل المساحة المتبقية من الحصة المجانية لمشروع Firebase.</p>
+                <div class="rounded-2xl border border-slate-200 bg-white p-3"><div class="flex items-center justify-between gap-2"><b class="text-[10px] text-slate-800">حالة الاتصال بـ Cloudflare</b><span id="data-usage-cloud-status" class="text-[9px] text-slate-500">جارٍ التحقق...</span></div><p id="data-usage-cloud-updated" class="text-[9px] text-slate-400 mt-2">يتم تقسيم البيانات تلقائياً لدعم أحجام تتجاوز 100 ميغابايت بدون قيود.</p><button type="button" onclick="refreshCloudDataUsage()" class="mt-3 w-full bg-slate-900 text-amber-400 rounded-xl py-2.5 text-[10px] font-black"><i class="fa-solid fa-rotate ml-1"></i>تحديث بيانات التخزين السحابي</button></div>
+                <p class="text-[9px] leading-relaxed text-slate-500">تم إلغاء الربط مع قاعدة البيانات السابقة (Supabase). لتفعيل المزامنة السحابية على Cloudflare، ضع رابط الـ Worker الخاص بك في المتغير CLOUDFLARE_WORKER_URL داخل ملف HTML.</p>
             </div>`;
             refreshCloudDataUsage();
         }
@@ -5209,28 +5044,30 @@
             const cloudStatus = document.getElementById('data-usage-cloud-status');
             const cloudUpdated = document.getElementById('data-usage-cloud-updated');
             if (!cloudSize || !cloudStatus) return;
+            if (!isCloudflareConfigured()) {
+                cloudSize.textContent = 'غير مربوط بعد';
+                cloudStatus.textContent = 'بانتظار رابط Worker';
+                if (cloudUpdated) cloudUpdated.textContent = 'تم فصل قاعدة البيانات السابقة. أضف رابط Cloudflare Worker في الكود للبدء بالمزامنة.';
+                return;
+            }
             cloudSize.textContent = 'جارٍ التحقق...';
-            cloudStatus.textContent = 'جارٍ الاتصال بفايربيس...';
+            cloudStatus.textContent = 'جارٍ الاتصال بـ Cloudflare...';
             try {
-                if (!isFirebaseConfigured() || !firebaseDb) throw new Error('أكمل إعداد Firebase أولاً.');
-                const manifest = await readFirebaseManifest();
-                if (!manifest) {
+                const row = await readCloudflareRecord();
+                if (!row || row.data == null) {
                     cloudSize.textContent = '0 بايت';
-                    cloudStatus.textContent = 'لم تُرفع البيانات بعد';
-                    if (cloudUpdated) cloudUpdated.textContent = 'لا يوجد فهرس بيانات في مسار Realtime Database حتى الآن.';
+                    cloudStatus.textContent = 'متصل (السجل فارغ)';
+                    if (cloudUpdated) cloudUpdated.textContent = 'الاتصال بـ Cloudflare يعمل بنجاح، ولم يُرفع أي سجل بعد.';
                     return;
                 }
-                let totalBytes = Number(manifest.totalBytes) || 0;
-                if (!totalBytes && manifest.keys) {
-                    Object.values(manifest.keys).forEach(entry => (entry.chunks || []).forEach(part => { totalBytes += Number(part.bytes) || 0; }));
-                }
-                cloudSize.textContent = formatStorageSize(totalBytes);
-                cloudStatus.textContent = 'تمت القراءة بنجاح';
-                if (cloudUpdated) cloudUpdated.textContent = `آخر تحديث في Firebase: ${manifest.updatedAt ? new Date(manifest.updatedAt).toLocaleString('ar-IQ') : 'غير محدد'}، وعدد الأجزاء: ${Object.values(manifest.keys || {}).reduce((sum, entry) => sum + ((entry.chunks || []).length), 0)}.`;
+                const bytes = row.totalBytes || getStorageByteLength(typeof row.data === 'string' ? row.data : JSON.stringify(row.data));
+                cloudSize.textContent = formatStorageSize(bytes);
+                cloudStatus.textContent = 'متصل بنجاح';
+                if (cloudUpdated) cloudUpdated.textContent = `آخر تحديث مسجل في Cloudflare: ${row.updated_at ? new Date(row.updated_at).toLocaleString('ar-IQ') : 'غير محدد'}.`;
             } catch (error) {
                 cloudSize.textContent = 'غير متاح حالياً';
                 cloudStatus.textContent = 'تعذر الاتصال';
-                if (cloudUpdated) cloudUpdated.textContent = 'تعذر قراءة فهرس Realtime Database الآن. تم الاحتفاظ بالبيانات المحلية ويمكن إعادة المحاولة بعد ضبط Firebase.';
+                if (cloudUpdated) cloudUpdated.textContent = 'تعذر قراءة السجل السحابي من Cloudflare الآن. تم الاحتفاظ بحجم البيانات المحلية.';
             }
         }
 
@@ -6287,8 +6124,8 @@
             const role = (document.getElementById('login-role') || {}).value || 'student';
             const code = String((document.getElementById('login-code') || {}).value || '').trim().toUpperCase();
             const error = document.getElementById('login-error');
-            if (firebaseIsLoading) {
-                if (error) { error.textContent = 'جاري تحميل بيانات Firebase؛ حاول الدخول بعد اكتمال التحميل.'; error.classList.remove('hidden'); }
+            if (cloudIsLoading) {
+                if (error) { error.textContent = 'جاري تحميل بيانات قاعدة البيانات؛ حاول الدخول بعد اكتمال التحميل.'; error.classList.remove('hidden'); }
                 return;
             }
             if (role === 'teacher' && code === String(appState.teacherPassword || '202026')) {
@@ -7027,7 +6864,7 @@
             if (localCandidates.length) {
                 localCandidates.sort((a, b) => getSnapshotTimestamp(b) - getSnapshotTimestamp(a));
                 appState = localCandidates[0];
-                delete appState['supabase' + 'Config'];
+                delete appState.supabaseConfig;
                 delete appState.googleConfig;
                 // ترحيل النسخ القديمة التي لم تكن تحمل وقت آخر تعديل: اعتبر نسخة هذا الجهاز مرجعاً
                 // أولياً حتى لا تستبدلها نسخة سحابية قديمة بسبب فشل المزامنة في الإصدار السابق.
@@ -7037,12 +6874,12 @@
 
             normalizeAppState();
             cleanupExpiredStudentMessages();
-            // Keep local backup immediately, then load Firebase data before normal use.
+            // Keep local backup immediately, then load the shared Cloudflare record if configured.
             persistLocalState(false);
             const app = document.getElementById('main-app-container'); if(app) app.style.display = 'none';
             const login = document.getElementById('login-screen'); if(login) login.style.display = 'flex';
             updateStatsBar();
-            await initializeFirebaseConnection();
+            await initializeCloudflareConnection();
             updateStatsBar();
             setInterval(() => {
                 const before = (appState.studentMessages || []).length;
