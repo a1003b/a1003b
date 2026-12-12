@@ -47,15 +47,6 @@
             font-family: 'Cairo', sans-serif;
             background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
         }
-
-        /* Prevent iOS Safari from zooming when a form field receives focus. */
-        @supports (-webkit-touch-callout: none) {
-            input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="button"]):not([type="submit"]):not([type="reset"]),
-            select,
-            textarea {
-                font-size: 16px !important;
-            }
-        }
         .no-scrollbar::-webkit-scrollbar {
             display: none;
         }
@@ -618,52 +609,6 @@
         let activeTeacherMessageFilter = 'all';
         let activeTeacherObjectionFilter = 'all';
 
-        // احتساب الحضور من جلسات الحضور الفعلية، مع الإبقاء على الرصيد التاريخي القديم مرة واحدة.
-        function getStudentSessionStatusCounts(student) {
-            const counts = { present: 0, absent: 0, excused: 0, dates: new Set(), logs: [] };
-            if (!student || student.id == null) return counts;
-            const studentKey = String(student.id);
-            (appState.savedSessions || []).forEach(session => {
-                if (!session || normalizeAcademicText(session.className || session.class) !== normalizeAcademicText(student.class) ||
-                    normalizeAcademicText(session.section || '') !== normalizeAcademicText(student.section || '') ||
-                    normalizeAcademicText(session.studyType || 'صباحي') !== normalizeAcademicText(student.studyType || 'صباحي')) return;
-                const records = session.records && typeof session.records === 'object' ? session.records : {};
-                if (!Object.prototype.hasOwnProperty.call(records, studentKey) || records[studentKey] == null || records[studentKey] === '') return;
-                const status = String(records[studentKey]).trim().toLowerCase();
-                const date = String(session.date || '');
-                if (date) counts.dates.add(date);
-                if (status === 'absent' || status === 'غائب') {
-                    counts.absent++;
-                    counts.logs.push({ date, day: getDayName(date), status: 'غائب' });
-                } else if (status === 'excused' || status === 'مجاز') {
-                    counts.excused++;
-                    counts.logs.push({ date, day: getDayName(date), status: 'مجاز' });
-                } else {
-                    counts.present++;
-                }
-            });
-            return counts;
-        }
-
-        function recalculateStudentAttendanceCounts(student) {
-            if (!student || student.id == null) return;
-            const counts = getStudentSessionStatusCounts(student);
-            const oldLogs = Array.isArray(student.absenceLog) ? student.absenceLog.filter(Boolean) : [];
-            // سجلات الغياب/الإجازات القديمة التي لا تقابل جلسة محفوظة تبقى كما هي.
-            const legacyLogs = oldLogs.filter(log => !counts.dates.has(String(log.date || '')));
-            const mergedLogs = [...legacyLogs];
-            const seen = new Set(mergedLogs.map(log => `${String(log.date || '')}|${String(log.status || '')}`));
-            counts.logs.forEach(log => {
-                const key = `${String(log.date || '')}|${String(log.status || '')}`;
-                if (!seen.has(key)) { seen.add(key); mergedLogs.push(log); }
-            });
-            student.absenceLog = mergedLogs.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
-            const base = Math.max(0, Number(student.attendanceBaseCount) || 0);
-            student.attendanceCount = base + counts.present;
-            student.absenceCount = legacyLogs.filter(log => log.status === 'غائب').length + counts.absent;
-            student.excusedCount = legacyLogs.filter(log => log.status === 'مجاز').length + counts.excused;
-        }
-
         function normalizeAppState() {
             if (!appState || typeof appState !== 'object') return;
             delete appState.supabaseConfig;
@@ -739,19 +684,6 @@
             appState.subjects.forEach(subject => { if (subject) subject.class = convertSchoolTerm(subject.class); });
             appState.schedule.forEach(item => { if (item) item.className = convertSchoolTerm(item.className); });
             appState.savedSessions.forEach(session => { if (session) session.className = convertSchoolTerm(session.className); });
-            // ترحيل رصيد الحضور السابق دون احتساب الجلسات المحفوظة مرتين.
-            appState.students.forEach(student => {
-                const sessionCounts = getStudentSessionStatusCounts(student);
-                if (student.attendanceBaseCount === undefined || student.attendanceBaseCount === null || !Number.isFinite(Number(student.attendanceBaseCount))) {
-                    const oldAttendance = Math.max(0, Number(student.attendanceCount) || 0);
-                    // الإصدار السابق كان يضع 14 تلقائياً للطالب الجديد ثم يضيف جلسة واحدة؛ صحّح هذا الرقم المصطنع.
-                    const wasOldDefault14 = sessionCounts.present > 0 && oldAttendance === 14 + sessionCounts.present &&
-                        !(Number(student.absenceCount) > 0) && !(Number(student.excusedCount) > 0) &&
-                        (!Array.isArray(student.absenceLog) || student.absenceLog.length === 0);
-                    student.attendanceBaseCount = wasOldDefault14 ? 0 : Math.max(0, oldAttendance - sessionCounts.present);
-                }
-                recalculateStudentAttendanceCounts(student);
-            });
             // توحيد ربط المواد القديمة: إذا كانت المادة مرتبطة بالصف فقط، تُربط بكل شعبة/دراسة موجودة لذلك الصف، دون تكرار ربط موجود مسبقاً.
             const sourceSubjects = appState.subjects.filter(subject => subject && typeof subject === 'object');
             const exactSubjectKeys = new Set(sourceSubjects.filter(subject => String(subject.section || '').trim()).map(subject =>
@@ -1109,79 +1041,22 @@
             return inp ? inp.value.trim().toLowerCase() : '';
         }
 
-        // --- Cloudflare Worker + D1 / R2 Cloud Database Connection (Supports > 100MB) ---
-        // ضع رابط الـ Cloudflare Worker الخاص بك هنا بعد إنشائه (مثال: https://school-db-api.your-subdomain.workers.dev)
+        // --- Cloudflare Worker + D1/R2 Cloud Database Connection (>100MB Chunked & Compressed Support) ---
         const CLOUDFLARE_WORKER_URL = 'https://schooldb.ly4918934.workers.dev';
-        // رمز حماية اختياري (يجب أن يطابق API_SECRET في إعدادات Worker لحماية البيانات)
-        const CLOUDFLARE_API_SECRET = 'smart-teacher-secret-2026';
         const CLOUDFLARE_RECORD_ID = 'school-system-main';
+        // تقسيم البيانات إلى حزم (Chunks) بحجم 750 كيلوبايت لضمان تجاوز حد 1MB للصف الواحد في Cloudflare D1 ودعم أكثر من 100 ميغابايت
+        const CLOUDFLARE_CHUNK_BYTES = 750 * 1024;
 
-        let cloudIsReady = false;
-        let cloudIsLoading = false;
-        let cloudSyncRunning = false;
-        let cloudSyncTimer = null;
-        let cloudPendingSnapshot = null;
-        let cloudLocalChangesWhileUnready = false;
-        let cloudLastUpdatedAt = '';
-        let cloudStorageInfo = { backend: 'Cloudflare', totalBytes: 0, limitLabel: 'حتى 5 GB مجاناً (D1) / 10 GB (R2)' };
+        let cloudDbIsReady = false;
+        let cloudDbIsLoading = false;
+        let cloudDbSyncRunning = false;
+        let cloudDbSyncTimer = null;
+        let cloudDbPendingSnapshot = null;
+        let cloudDbLocalChangesWhileUnready = false;
+        let cloudDbLastUpdatedAt = '';
+        let cloudDbLastStorageStats = null;
 
-        function isCloudflareConfigured() {
-            return Boolean(
-                CLOUDFLARE_WORKER_URL &&
-                CLOUDFLARE_WORKER_URL.startsWith('http') &&
-                !CLOUDFLARE_WORKER_URL.includes('YOUR-WORKER-SUBDOMAIN')
-            );
-        }
-
-        // نسخة احتياطية ثانية عبر IndexedDB: تتحمل أحجاماً كبيرة تتجاوز 100 ميغابايت محلياً على الجهاز
-        const LOCAL_BACKUP_DB_NAME = 'smart-teacher-school-storage';
-        const LOCAL_BACKUP_STORE = 'snapshots';
-        let localBackupDbPromise = null;
-        function openLocalBackupDB() {
-            if (!window.indexedDB) return Promise.reject(new Error('IndexedDB غير متاح'));
-            if (localBackupDbPromise) return localBackupDbPromise;
-            localBackupDbPromise = new Promise((resolve, reject) => {
-                const request = window.indexedDB.open(LOCAL_BACKUP_DB_NAME, 1);
-                request.onupgradeneeded = () => {
-                    const db = request.result;
-                    if (!db.objectStoreNames.contains(LOCAL_BACKUP_STORE)) db.createObjectStore(LOCAL_BACKUP_STORE, { keyPath: 'id' });
-                };
-                request.onsuccess = () => resolve(request.result);
-                request.onerror = () => reject(request.error || new Error('تعذر فتح التخزين المحلي الاحتياطي'));
-                request.onblocked = () => reject(new Error('تخزين البيانات مشغول في نافذة أخرى'));
-            }).catch(error => { localBackupDbPromise = null; throw error; });
-            return localBackupDbPromise;
-        }
-        async function saveIndexedBackup(snapshot) {
-            const db = await openLocalBackupDB();
-            return new Promise((resolve, reject) => {
-                const transaction = db.transaction(LOCAL_BACKUP_STORE, 'readwrite');
-                transaction.objectStore(LOCAL_BACKUP_STORE).put({ id: 'main', data: snapshot });
-                transaction.oncomplete = () => resolve(true);
-                transaction.onerror = () => reject(transaction.error || new Error('تعذر حفظ النسخة الاحتياطية'));
-                transaction.onabort = () => reject(transaction.error || new Error('أُلغي حفظ النسخة الاحتياطية'));
-            });
-        }
-        async function readIndexedBackup() {
-            try {
-                const db = await openLocalBackupDB();
-                return await new Promise((resolve, reject) => {
-                    const transaction = db.transaction(LOCAL_BACKUP_STORE, 'readonly');
-                    const request = transaction.objectStore(LOCAL_BACKUP_STORE).get('main');
-                    request.onsuccess = () => resolve(request.result && request.result.data ? request.result.data : null);
-                    request.onerror = () => reject(request.error || new Error('تعذر قراءة النسخة الاحتياطية'));
-                });
-            } catch (error) {
-                console.warn('IndexedDB backup read unavailable:', error);
-                return null;
-            }
-        }
-        function getSnapshotTimestamp(snapshot) {
-            const value = snapshot && snapshot.__localUpdatedAt ? Date.parse(snapshot.__localUpdatedAt) : 0;
-            return Number.isFinite(value) ? value : 0;
-        }
-
-        function setCloudStatus(status, label) {
+        function setCloudDbStatus(status, label) {
             const badge = document.getElementById('local-status-badge');
             if (!badge) return;
             const dot = badge.querySelector('span');
@@ -1195,7 +1070,7 @@
             if (status === 'syncing' || status === 'loading') {
                 badge.classList.add('bg-amber-500/15', 'border-amber-500/30', 'text-amber-200');
                 if (dot) dot.classList.add('bg-amber-300');
-            } else if (status === 'error' || status === 'offline' || status === 'unconfigured') {
+            } else if (status === 'error' || status === 'offline') {
                 badge.classList.add('bg-rose-500/15', 'border-rose-500/30', 'text-rose-200');
                 if (dot) dot.classList.add('bg-rose-300');
             } else {
@@ -1203,11 +1078,9 @@
                 if (dot) dot.classList.add('bg-emerald-400');
             }
             if (text) text.textContent = label || (status === 'connected' ? 'متصل بـ Cloudflare' : 'حفظ محلي');
-            badge.title = status === 'unconfigured'
-                ? 'تم إلغاء القاعدة السابقة؛ أضف رابط Cloudflare Worker في الكود لتفعيل المزامنة السحابية.'
-                : (status === 'error' || status === 'offline'
-                    ? 'تعذر الاتصال بقاعدة بيانات Cloudflare؛ البيانات الحالية محفوظة محلياً.'
-                    : 'حالة الاتصال بقاعدة بيانات Cloudflare السحابية');
+            badge.title = status === 'error' || status === 'offline'
+                ? 'تعذر الاتصال بقاعدة بيانات Cloudflare؛ البيانات الحالية محفوظة محلياً.'
+                : 'حالة الاتصال بقاعدة بيانات Cloudflare السحابية';
         }
 
         function getSafeStateSnapshot() {
@@ -1216,279 +1089,352 @@
             const safeState = JSON.parse(JSON.stringify(appState));
             delete safeState.supabaseConfig;
             delete safeState.googleConfig;
+            delete safeState.cloudflareConfig;
             return safeState;
         }
 
-        function getCloudflareHeaders(extraHeaders = {}) {
-            const headers = {
-                'Content-Type': 'application/json',
-                ...extraHeaders
-            };
-            if (CLOUDFLARE_API_SECRET) {
-                headers['X-API-Secret'] = CLOUDFLARE_API_SECRET;
-            }
-            return headers;
-        }
-
-        // تقسيم البيانات الكبيرة (أكثر من 100 ميكا) تلقائياً إلى أجزاء 800KB لتجاوز حد حجم صف SQLite/D1 (1MB) بسهولة
-        const CLOUD_CHUNK_SIZE = 800 * 1024; // 800 KB لكل جزء
-
-        async function readCloudflareRecord() {
-            if (!isCloudflareConfigured()) {
-                throw new Error('لم يتم ضبط رابط CLOUDFLARE_WORKER_URL بعد');
-            }
-            const baseUrl = CLOUDFLARE_WORKER_URL.replace(/\/+$/, '');
-            const response = await fetch(`${baseUrl}/state?id=${encodeURIComponent(CLOUDFLARE_RECORD_ID)}`, {
-                method: 'GET',
-                headers: getCloudflareHeaders({ Accept: 'application/json' }),
-                cache: 'no-store'
-            });
-            if (response.status === 404) {
+        // ضغط وفك ضغط البيانات (Gzip) لتقليل استهلاك الشبكة وتسريع نقل الجداول الضخمة (>100MB)
+        async function compressTextToBase64(text) {
+            if (typeof CompressionStream === 'undefined') return null;
+            try {
+                const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
+                const buffer = await new Response(stream).arrayBuffer();
+                const bytes = new Uint8Array(buffer);
+                let binary = '';
+                const step = 0x8000;
+                for (let i = 0; i < bytes.length; i += step) {
+                    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+                }
+                return btoa(binary);
+            } catch (e) {
                 return null;
             }
+        }
+
+        async function decompressBase64ToText(base64Str) {
+            if (typeof DecompressionStream === 'undefined') {
+                throw new Error('المتصفح لا يدعم فك ضغط البيانات المضغوطة');
+            }
+            const binary = atob(base64Str);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+            const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+            return await new Response(stream).text();
+        }
+
+        function splitStringIntoUtf8Chunks(str, maxBytes = CLOUDFLARE_CHUNK_BYTES) {
+            const chunks = [];
+            let current = '';
+            let currentBytes = 0;
+            for (let i = 0; i < str.length; i++) {
+                const code = str.charCodeAt(i);
+                let charStr = str[i];
+                let charBytes = 1;
+                if (code >= 0xD800 && code <= 0xDBFF && i + 1 < str.length) {
+                    charStr += str[++i];
+                    charBytes = 4;
+                } else if (code >= 0x800) {
+                    charBytes = 3;
+                } else if (code >= 0x80) {
+                    charBytes = 2;
+                }
+                if (currentBytes + charBytes > maxBytes && current.length > 0) {
+                    chunks.push(current);
+                    current = '';
+                    currentBytes = 0;
+                }
+                current += charStr;
+                currentBytes += charBytes;
+            }
+            if (current.length > 0 || chunks.length === 0) chunks.push(current);
+            return chunks;
+        }
+
+        function extractCloudPayload(raw) {
+            if (!raw) return null;
+            if (Array.isArray(raw)) return raw.length ? extractCloudPayload(raw[0]) : null;
+            if (typeof raw === 'string') {
+                try { return extractCloudPayload(JSON.parse(raw)); } catch (_) { return null; }
+            }
+            if (typeof raw !== 'object') return null;
+            if (Array.isArray(raw.students) && Array.isArray(raw.classes)) {
+                return { data: raw, updated_at: raw.updated_at || '' };
+            }
+            if (raw.data !== undefined) {
+                const nested = typeof raw.data === 'string' ? JSON.parse(raw.data) : raw.data;
+                if (nested && Array.isArray(nested.students) && Array.isArray(nested.classes)) {
+                    return { data: nested, updated_at: raw.updated_at || nested.updated_at || '' };
+                }
+            }
+            if (raw.result !== undefined) return extractCloudPayload(raw.result);
+            if (raw.record !== undefined) return extractCloudPayload(raw.record);
+            return null;
+        }
+
+        async function readCloudflareRecord() {
+            const endpoint = `${CLOUDFLARE_WORKER_URL.replace(/\/+$/, '')}/?id=${encodeURIComponent(CLOUDFLARE_RECORD_ID)}`;
+            const response = await fetch(endpoint, {
+                method: 'GET',
+                headers: { 'Accept': 'application/json' },
+                cache: 'no-store'
+            });
+            if (response.status === 404) return null;
             if (!response.ok) {
                 const detail = await response.text().catch(() => '');
                 throw new Error(`Cloudflare read failed (${response.status}): ${detail || response.statusText}`);
             }
-            return response.json();
+            const payload = await response.json();
+            if (!payload || payload.empty || payload.exists === false) return null;
+
+            // دعم استرجاع الحزم المجزأة (Chunked Storage) لتجاوز حدود حجم الصف الواحد ودعم +100MB
+            if (payload.chunked && Number(payload.totalChunks) > 0) {
+                const totalChunks = Number(payload.totalChunks);
+                const parts = new Array(totalChunks);
+                for (let idx = 0; idx < totalChunks; idx++) {
+                    const chunkUrl = `${CLOUDFLARE_WORKER_URL.replace(/\/+$/, '')}/?id=${encodeURIComponent(CLOUDFLARE_RECORD_ID)}&chunk=${idx}`;
+                    const chunkRes = await fetch(chunkUrl, {
+                        method: 'GET',
+                        headers: { 'Accept': 'application/json' },
+                        cache: 'no-store'
+                    });
+                    if (!chunkRes.ok) throw new Error(`Cloudflare chunk ${idx} read failed (${chunkRes.status})`);
+                    const chunkJson = await chunkRes.json();
+                    parts[idx] = String(chunkJson.chunkData ?? chunkJson.data ?? '');
+                }
+                const combined = parts.join('');
+                const jsonText = payload.compressed ? await decompressBase64ToText(combined) : combined;
+                const parsedData = JSON.parse(jsonText);
+                return {
+                    data: parsedData,
+                    updated_at: payload.updated_at || '',
+                    rawBytes: Number(payload.rawBytes) || getStorageByteLength(jsonText),
+                    storedBytes: Number(payload.storedBytes) || getStorageByteLength(combined),
+                    totalChunks
+                };
+            }
+
+            if (payload.compressed && typeof payload.compressedData === 'string') {
+                const jsonText = await decompressBase64ToText(payload.compressedData);
+                const parsedData = JSON.parse(jsonText);
+                return {
+                    data: parsedData,
+                    updated_at: payload.updated_at || '',
+                    rawBytes: getStorageByteLength(jsonText),
+                    storedBytes: getStorageByteLength(payload.compressedData),
+                    totalChunks: 1
+                };
+            }
+
+            const extracted = extractCloudPayload(payload);
+            if (!extracted) return null;
+            const rawBytes = getStorageByteLength(JSON.stringify(extracted.data));
+            return { ...extracted, rawBytes, storedBytes: rawBytes, totalChunks: 1 };
         }
 
         async function writeCloudflareRecord(snapshot) {
-            if (!isCloudflareConfigured()) {
-                throw new Error('لم يتم ضبط رابط CLOUDFLARE_WORKER_URL بعد');
-            }
             const baseUrl = CLOUDFLARE_WORKER_URL.replace(/\/+$/, '');
-            const serialized = JSON.stringify(snapshot);
-            const totalBytes = getStorageByteLength(serialized);
+            const jsonText = JSON.stringify(snapshot);
+            const rawBytes = getStorageByteLength(jsonText);
             const updatedAt = new Date().toISOString();
 
-            // تقسيم النص إلى أجزاء آمنة (800KB للجزء) لدعم قواعد بيانات تتجاوز 100 ميغابايت على Cloudflare D1 مجاناً
-            const chunks = [];
-            for (let i = 0; i < serialized.length; i += CLOUD_CHUNK_SIZE) {
-                chunks.push(serialized.slice(i, i + CLOUD_CHUNK_SIZE));
-            }
-            if (chunks.length === 0) chunks.push('{}');
-
-            for (let idx = 0; idx < chunks.length; idx++) {
-                const res = await fetch(`${baseUrl}/chunk`, {
-                    method: 'POST',
-                    headers: getCloudflareHeaders(),
-                    body: JSON.stringify({
-                        id: CLOUDFLARE_RECORD_ID,
-                        chunkIndex: idx,
-                        totalChunks: chunks.length,
-                        payload: chunks[idx],
-                        updated_at: updatedAt
-                    })
-                });
-                if (!res.ok) {
-                    const detail = await res.text().catch(() => '');
-                    throw new Error(`Cloudflare chunk ${idx + 1}/${chunks.length} failed (${res.status}): ${detail || res.statusText}`);
+            // ضغط البيانات عند تجاوز 256 كيلوبايت لتسريع الرفع وتقليل حجم التخزين
+            let encodedPayload = jsonText;
+            let compressed = false;
+            if (rawBytes > 256 * 1024) {
+                const gzBase64 = await compressTextToBase64(jsonText);
+                if (gzBase64 && gzBase64.length < jsonText.length) {
+                    encodedPayload = gzBase64;
+                    compressed = true;
                 }
             }
 
-            // تثبيت النسخة وحذف أي أجزاء قديمة زائدة
-            const commitRes = await fetch(`${baseUrl}/commit`, {
+            const storedBytes = getStorageByteLength(encodedPayload);
+
+            // إذا كان حجم البيانات كبيراً (أكثر من 750KB وحتى 100MB+) يتم تقسيمها تلقائياً إلى حزم متسلسلة
+            if (storedBytes > CLOUDFLARE_CHUNK_BYTES) {
+                const chunks = splitStringIntoUtf8Chunks(encodedPayload, CLOUDFLARE_CHUNK_BYTES);
+                const batchId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                for (let i = 0; i < chunks.length; i++) {
+                    const chunkRes = await fetch(baseUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            action: 'save_chunk',
+                            id: CLOUDFLARE_RECORD_ID,
+                            batchId,
+                            chunkIndex: i,
+                            totalChunks: chunks.length,
+                            chunkData: chunks[i],
+                            updated_at: updatedAt
+                        })
+                    });
+                    if (!chunkRes.ok) {
+                        const detail = await chunkRes.text().catch(() => '');
+                        throw new Error(`Cloudflare chunk ${i} write failed (${chunkRes.status}): ${detail || chunkRes.statusText}`);
+                    }
+                }
+                const commitRes = await fetch(baseUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'commit_chunks',
+                        id: CLOUDFLARE_RECORD_ID,
+                        batchId,
+                        totalChunks: chunks.length,
+                        compressed,
+                        rawBytes,
+                        storedBytes,
+                        updated_at: updatedAt
+                    })
+                });
+                if (!commitRes.ok) {
+                    const detail = await commitRes.text().catch(() => '');
+                    throw new Error(`Cloudflare commit failed (${commitRes.status}): ${detail || commitRes.statusText}`);
+                }
+                cloudDbLastStorageStats = { rawBytes, storedBytes, totalChunks: chunks.length, compressed, updated_at: updatedAt };
+                return;
+            }
+
+            const response = await fetch(baseUrl, {
                 method: 'POST',
-                headers: getCloudflareHeaders(),
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     id: CLOUDFLARE_RECORD_ID,
-                    totalChunks: chunks.length,
-                    totalBytes: totalBytes,
+                    data: snapshot,
+                    rawBytes,
+                    storedBytes,
                     updated_at: updatedAt
                 })
             });
-            if (!commitRes.ok) {
-                const detail = await commitRes.text().catch(() => '');
-                throw new Error(`Cloudflare commit failed (${commitRes.status}): ${detail || commitRes.statusText}`);
+            if (!response.ok) {
+                const detail = await response.text().catch(() => '');
+                throw new Error(`Cloudflare write failed (${response.status}): ${detail || response.statusText}`);
             }
-            cloudStorageInfo.totalBytes = totalBytes;
+            cloudDbLastStorageStats = { rawBytes, storedBytes, totalChunks: 1, compressed: false, updated_at: updatedAt };
         }
 
-        function queueCloudSave(snapshot, immediate = false) {
-            if (!isCloudflareConfigured()) {
-                setCloudStatus('unconfigured', 'محفوظ محلياً');
+        function queueCloudflareSave(snapshot) {
+            if (!cloudDbIsReady) {
+                cloudDbPendingSnapshot = snapshot || getSafeStateSnapshot();
+                cloudDbLocalChangesWhileUnready = true;
                 return;
             }
-            if (!cloudIsReady) {
-                cloudPendingSnapshot = snapshot || getSafeStateSnapshot();
-                cloudLocalChangesWhileUnready = true;
-                return;
-            }
-            cloudPendingSnapshot = snapshot || getSafeStateSnapshot();
-            setCloudStatus('syncing', 'جارٍ المزامنة');
-            if (cloudSyncTimer) { clearTimeout(cloudSyncTimer); cloudSyncTimer = null; }
-            if (immediate) {
-                flushCloudSave();
-            } else {
-                cloudSyncTimer = setTimeout(() => {
-                    cloudSyncTimer = null;
-                    flushCloudSave();
-                }, 350);
-            }
+            cloudDbPendingSnapshot = snapshot || getSafeStateSnapshot();
+            setCloudDbStatus('syncing', 'جارٍ المزامنة');
+            if (cloudDbSyncTimer) clearTimeout(cloudDbSyncTimer);
+            cloudDbSyncTimer = setTimeout(() => {
+                cloudDbSyncTimer = null;
+                flushCloudflareSave();
+            }, 500);
         }
 
-        async function flushCloudSave() {
-            if (cloudSyncRunning || !cloudIsReady || !cloudPendingSnapshot) return;
-            const snapshot = cloudPendingSnapshot;
-            cloudPendingSnapshot = null;
-            cloudSyncRunning = true;
+        async function flushCloudflareSave() {
+            if (cloudDbSyncRunning || !cloudDbIsReady || !cloudDbPendingSnapshot) return;
+            const snapshot = cloudDbPendingSnapshot;
+            cloudDbPendingSnapshot = null;
+            cloudDbSyncRunning = true;
             let saveFailed = false;
             try {
                 await writeCloudflareRecord(snapshot);
-                cloudLastUpdatedAt = new Date().toISOString();
-                if (cloudPendingSnapshot) {
-                    setCloudStatus('syncing', 'جارٍ المزامنة');
+                cloudDbLastUpdatedAt = new Date().toISOString();
+                if (cloudDbPendingSnapshot) {
+                    setCloudDbStatus('syncing', 'جارٍ المزامنة');
                 } else {
-                    setCloudStatus('connected', 'تمت المزامنة');
+                    setCloudDbStatus('connected', 'تمت المزامنة');
                 }
             } catch (error) {
                 saveFailed = true;
                 console.error('Cloudflare save error:', error);
-                if (!cloudPendingSnapshot) cloudPendingSnapshot = snapshot;
-                setCloudStatus('error', 'تعذر الحفظ السحابي');
+                if (!cloudDbPendingSnapshot) cloudDbPendingSnapshot = snapshot;
+                setCloudDbStatus('error', 'تعذر الحفظ السحابي');
             } finally {
-                cloudSyncRunning = false;
-                if (cloudPendingSnapshot && cloudIsReady && !cloudSyncTimer) {
-                    const queuedIsNewer = JSON.stringify(cloudPendingSnapshot) !== JSON.stringify(snapshot);
-                    if (!saveFailed || queuedIsNewer) cloudSyncTimer = setTimeout(() => {
-                        cloudSyncTimer = null;
-                        flushCloudSave();
-                    }, saveFailed ? 1500 : 350);
+                cloudDbSyncRunning = false;
+                if (cloudDbPendingSnapshot && cloudDbIsReady && !cloudDbSyncTimer) {
+                    const queuedIsNewer = JSON.stringify(cloudDbPendingSnapshot) !== JSON.stringify(snapshot);
+                    if (!saveFailed || queuedIsNewer) cloudDbSyncTimer = setTimeout(() => {
+                        cloudDbSyncTimer = null;
+                        flushCloudflareSave();
+                    }, saveFailed ? 1000 : 250);
                 }
             }
         }
 
         async function initializeCloudflareConnection() {
-            if (!isCloudflareConfigured()) {
-                cloudIsReady = false;
-                cloudIsLoading = false;
-                setCloudStatus('unconfigured', 'محفوظ محلياً');
-                return;
-            }
-            if (cloudIsLoading) return;
-            cloudIsLoading = true;
-            setCloudStatus('loading', 'جاري تحميل البيانات');
+            if (cloudDbIsLoading) return;
+            cloudDbIsLoading = true;
+            setCloudDbStatus('loading', 'جاري تحميل البيانات');
             try {
-                const result = await readCloudflareRecord();
-                if (result && result.data) {
-                    const cloudState = typeof result.data === 'string' ? JSON.parse(result.data) : result.data;
+                const record = await readCloudflareRecord();
+                if (record && record.data) {
+                    const cloudState = record.data;
                     if (!cloudState || typeof cloudState !== 'object' || !Array.isArray(cloudState.students) || !Array.isArray(cloudState.classes)) {
-                        throw new Error('سجل Cloudflare موجود لكن بنية البيانات غير صالحة؛ لم يتم استبداله لحماية البيانات.');
+                        throw new Error('سجل قاعدة البيانات موجود لكن بنية البيانات غير صالحة؛ لم يتم استبداله لحماية البيانات.');
                     }
-                    cloudLastUpdatedAt = String(result.updated_at || '');
-                    if (result.totalBytes) cloudStorageInfo.totalBytes = Number(result.totalBytes) || 0;
-                    const localSnapshot = getSafeStateSnapshot();
-                    const localUpdatedAt = getSnapshotTimestamp(localSnapshot);
-                    const cloudUpdatedAt = getSnapshotTimestamp(cloudState) || (Date.parse(result.updated_at || '') || 0);
-                    if (cloudLocalChangesWhileUnready && cloudPendingSnapshot) {
-                        cloudIsReady = true;
-                        cloudLocalChangesWhileUnready = false;
-                        queueCloudSave(getSafeStateSnapshot(), true);
-                    } else if (localUpdatedAt > cloudUpdatedAt) {
-                        cloudIsReady = true;
-                        cloudLocalChangesWhileUnready = false;
-                        queueCloudSave(localSnapshot, true);
+                    cloudDbLastUpdatedAt = String(record.updated_at || '');
+                    cloudDbLastStorageStats = {
+                        rawBytes: record.rawBytes,
+                        storedBytes: record.storedBytes,
+                        totalChunks: record.totalChunks || 1,
+                        updated_at: cloudDbLastUpdatedAt
+                    };
+                    if (cloudDbLocalChangesWhileUnready && cloudDbPendingSnapshot) {
+                        cloudDbIsReady = true;
+                        cloudDbLocalChangesWhileUnready = false;
+                        queueCloudflareSave(getSafeStateSnapshot());
                     } else {
                         appState = cloudState;
                         normalizeAppState();
                         cleanupExpiredStudentMessages();
                         persistLocalState(false);
-                        cloudIsReady = true;
-                        setCloudStatus('connected', 'متصل بـ Cloudflare');
+                        cloudDbIsReady = true;
+                        setCloudDbStatus('connected', 'متصل بـ Cloudflare');
                     }
                 } else {
                     const initialSnapshot = getSafeStateSnapshot();
                     await writeCloudflareRecord(initialSnapshot);
-                    cloudIsReady = true;
-                    cloudLastUpdatedAt = new Date().toISOString();
-                    if (cloudPendingSnapshot) {
-                        cloudLocalChangesWhileUnready = false;
-                        queueCloudSave(getSafeStateSnapshot());
+                    cloudDbIsReady = true;
+                    cloudDbLastUpdatedAt = new Date().toISOString();
+                    if (cloudDbPendingSnapshot) {
+                        cloudDbLocalChangesWhileUnready = false;
+                        queueCloudflareSave(getSafeStateSnapshot());
                     } else {
                         persistLocalState(false);
-                        setCloudStatus('connected', 'تم ربط Cloudflare');
+                        setCloudDbStatus('connected', 'تم الربط بـ Cloudflare');
                     }
                 }
                 updateStatsBar();
             } catch (error) {
-                cloudIsReady = false;
+                cloudDbIsReady = false;
                 console.error('Cloudflare connection error:', error);
-                setCloudStatus('offline', 'محفوظ محلياً');
+                setCloudDbStatus('offline', 'محفوظ محلياً');
             } finally {
-                cloudIsLoading = false;
+                cloudDbIsLoading = false;
             }
         }
 
-        function persistLocalState(syncToCloud = true, immediate = false) {
+        function persistLocalState(syncToCloud = true) {
             try {
-                if (syncToCloud) appState.__localUpdatedAt = new Date().toISOString();
                 const safeState = getSafeStateSnapshot();
-                const serialized = JSON.stringify(safeState);
-                let localStorageSaved = false;
                 try {
-                    localStorage.setItem('sp_academic_local_data', serialized);
-                    localStorageSaved = true;
-                } catch (storageError) {
-                    // إذا تجاوزت البيانات 5MB (حد localStorage)، نعتمد على IndexedDB + Cloudflare تلقائياً دون أي خطأ
-                    console.warn('localStorage capacity limit reached, using IndexedDB & Cloudflare:', storageError);
+                    localStorage.setItem('sp_academic_local_data', JSON.stringify(safeState));
+                } catch (quotaErr) {
+                    // في حال تجاوز البيانات حد المتصفح المحلي (5-10MB)، تستمر المزامنة السحابية مع Cloudflare حتى +100MB دون توقف
+                    console.warn('LocalStorage quota exceeded, relying on Cloudflare cloud storage:', quotaErr);
                 }
-                // الحفظ في IndexedDB يدعم مئات الميغابايت محلياً
-                saveIndexedBackup(safeState).catch(error => console.warn('IndexedDB backup save error:', error));
-                if (!localStorageSaved && !window.indexedDB) {
-                    showToast('تعذر الحفظ على هذا الجهاز؛ صدّر نسخة احتياطية فوراً', 'error');
-                }
-                if (syncToCloud) queueCloudSave(safeState, immediate);
+                if (syncToCloud) queueCloudflareSave(safeState);
             } catch (storageError) {
                 console.warn('State snapshot error:', storageError);
-                showToast('تعذر تجهيز نسخة الحفظ؛ صدّر نسخة احتياطية لتجنب فقدان البيانات', 'error');
+                showToast('تعذر تجهيز البيانات للحفظ؛ صدّر نسخة احتياطية لتجنب فقدان البيانات', 'error');
             }
         }
-
-        function flushStateOnPageHide() {
-            try {
-                const snapshot = getSafeStateSnapshot();
-                const serialized = JSON.stringify(snapshot);
-                try { localStorage.setItem('sp_academic_local_data', serialized); } catch (_) {}
-                saveIndexedBackup(snapshot).catch(error => console.warn('Final IndexedDB backup error:', error));
-                if (cloudIsReady && isCloudflareConfigured()) {
-                    const baseUrl = CLOUDFLARE_WORKER_URL.replace(/\/+$/, '');
-                    const updatedAt = new Date().toISOString();
-                    const body = JSON.stringify({
-                        id: CLOUDFLARE_RECORD_ID,
-                        chunkIndex: 0,
-                        totalChunks: 1,
-                        payload: serialized,
-                        updated_at: updatedAt,
-                        autoCommit: true
-                    });
-                    const bodySize = new Blob([body]).size;
-                    if (bodySize <= 60000) {
-                        if (cloudSyncTimer) { clearTimeout(cloudSyncTimer); cloudSyncTimer = null; }
-                        fetch(`${baseUrl}/chunk`, {
-                            method: 'POST',
-                            headers: getCloudflareHeaders(),
-                            body,
-                            keepalive: true
-                        }).catch(error => console.warn('Final cloud save deferred:', error));
-                    }
-                }
-            } catch (error) {
-                console.warn('Page-hide save error:', error);
-            }
-        }
-        window.addEventListener('pagehide', flushStateOnPageHide);
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'hidden') flushStateOnPageHide();
-        });
 
         window.addEventListener('online', function () {
-            if (!cloudIsReady && !cloudIsLoading && isCloudflareConfigured()) {
+            if (!cloudDbIsReady && !cloudDbIsLoading) {
                 initializeCloudflareConnection();
-            } else if (cloudIsReady && cloudPendingSnapshot && !cloudSyncTimer) {
-                cloudSyncTimer = setTimeout(() => {
-                    cloudSyncTimer = null;
-                    flushCloudSave();
+            } else if (cloudDbIsReady && cloudDbPendingSnapshot && !cloudDbSyncTimer) {
+                cloudDbSyncTimer = setTimeout(() => {
+                    cloudDbSyncTimer = null;
+                    flushCloudflareSave();
                 }, 100);
             }
         });
@@ -1527,7 +1473,7 @@
                     delete appState.supabaseConfig;
                     delete appState.googleConfig;
                     normalizeAppState();
-                    persistLocalState(true, true);
+                    persistLocalState();
                     updateStatsBar();
                     renderContent();
                     closeModal();
@@ -1565,8 +1511,7 @@
             appState.gradeObjections = [];
             appState.schoolInfo = { name: 'مدرسة النموذجية', university: '', college: '', department: 'الإدارة', teacher: 'المدرس', subject: '', year: '', logo: '' };
             appState.subjectAssignmentSchemaVersion = 2;
-            appState.__localUpdatedAt = new Date().toISOString();
-            persistLocalState(true, true);
+            persistLocalState();
             closeModal();
             updateStatsBar();
             renderContent();
@@ -2349,8 +2294,15 @@
 
         function deleteSavedSession(sessId) {
             if (!confirm("هل أنت متأكد من رغبتك في حذف جلسة الحضور هذه نهائياً؟")) return;
-            appState.savedSessions = appState.savedSessions.filter(s => String(s.id) !== String(sessId));
-            appState.students.forEach(recalculateStudentAttendanceCounts);
+            const sessToDelete = appState.savedSessions.find(s => s.id === sessId);
+            if (sessToDelete) {
+                appState.students.forEach(st => {
+                    if (st.absenceLog) {
+                        st.absenceLog = st.absenceLog.filter(log => log.date !== sessToDelete.date);
+                    }
+                });
+            }
+            appState.savedSessions = appState.savedSessions.filter(s => s.id !== sessId);
             persistLocalState();
             showToast("تم حذف جلسة الحضور بنجاح!");
             renderContent();
@@ -2555,9 +2507,30 @@
                 appState.savedSessions.unshift(newSession);
             }
 
-            // إعادة احتساب الأرقام من الجلسات المحفوظة تمنع إضافة 14 حضوراً وهمياً للطالب الجديد،
-            // كما تجعل تعديل الجلسة أو تغيير حالتها ينعكس بصورة صحيحة على واجهة الطالب.
-            appState.students.forEach(recalculateStudentAttendanceCounts);
+            currentLoadedAttendanceStudents.forEach(st => {
+                let currentStudent = appState.students.find(s => s.id === st.id);
+                if (!currentStudent) return;
+
+                if (!currentStudent.absenceLog) currentStudent.absenceLog = [];
+                currentStudent.absenceLog = currentStudent.absenceLog.filter(log => log.date !== dateVal);
+
+                let stStatus = cleanRecords[st.id] || cleanRecords[String(st.id)] || 'present';
+
+                if (stStatus === 'absent') {
+                    currentStudent.absenceLog.push({ date: dateVal, day: dayText, status: "غائب" });
+                } else if (stStatus === 'excused') {
+                    currentStudent.absenceLog.push({ date: dateVal, day: dayText, status: "مجاز" });
+                }
+
+                let absCount = currentStudent.absenceLog.filter(l => l.status === 'غائب').length;
+                let excCount = currentStudent.absenceLog.filter(l => l.status === 'مجاز').length;
+                currentStudent.absenceCount = absCount;
+                currentStudent.excusedCount = excCount;
+                if (!currentStudent.attendanceCount) currentStudent.attendanceCount = 14;
+                if (stStatus === 'present' && !editingSessionId) {
+                    currentStudent.attendanceCount += 1;
+                }
+            });
 
             showToast("تم حفظ جلسة الحضور بنجاح وربطها مع التقارير!");
             persistLocalState();
@@ -3584,7 +3557,7 @@
                             <span>التاريخ: ${new Date().toLocaleDateString('ar-IQ')}</span>
                         </div>
                         <div class="flex gap-2">
-                            <button onclick="handleReportPrint()" class="bg-slate-900 text-amber-400 px-3 py-1.5 rounded-xl flex items-center gap-1.5 hover:bg-slate-800 font-black shadow-sm transition-all">
+                            <button onclick="window.print()" class="bg-slate-900 text-amber-400 px-3 py-1.5 rounded-xl flex items-center gap-1.5 hover:bg-slate-800 font-black shadow-sm transition-all">
                                 <i class="fa-solid fa-print"></i> 
                                 <span>طباعة / حفظ PDF</span>
                             </button>
@@ -5025,16 +4998,16 @@
             bodyEl.innerHTML = `<div class="space-y-3">
                 <div class="rounded-3xl bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 text-white p-4 relative overflow-hidden">
                     <div class="absolute -left-3 -bottom-5 text-7xl opacity-10"><i class="fa-solid fa-database"></i></div>
-                    <div class="relative flex items-center gap-3"><span class="w-12 h-12 rounded-2xl bg-amber-400/15 text-amber-300 flex items-center justify-center text-xl"><i class="fa-solid fa-chart-pie"></i></span><div><h3 class="font-black text-sm">بيانات التخزين (Cloudflare)</h3><p class="text-[10px] text-slate-300 mt-1">قياس حجم بيانات المنظومة المحفوظة محلياً وعلى سحابة Cloudflare</p></div></div>
+                    <div class="relative flex items-center gap-3"><span class="w-12 h-12 rounded-2xl bg-amber-400/15 text-amber-300 flex items-center justify-center text-xl"><i class="fa-solid fa-chart-pie"></i></span><div><h3 class="font-black text-sm">بيانات التخزين</h3><p class="text-[10px] text-slate-300 mt-1">قياس حجم بيانات المنظومة المحفوظة حالياً</p></div></div>
                 </div>
                 <div class="grid grid-cols-2 gap-2">
                     <div class="rounded-2xl border border-sky-100 bg-sky-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-sky-700 flex items-center justify-center mb-2"><i class="fa-solid fa-hard-drive"></i></span><p class="text-[9px] text-sky-800 font-bold">بيانات النظام المحفوظة محلياً</p><strong id="data-usage-local" class="block text-xs text-slate-900 mt-1">${formatStorageSize(localSize)}</strong></div>
-                    <div class="rounded-2xl border border-violet-100 bg-violet-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-violet-700 flex items-center justify-center mb-2"><i class="fa-solid fa-cloud"></i></span><p class="text-[9px] text-violet-800 font-bold">حجم بيانات Cloudflare السحابية</p><strong id="data-usage-cloud" class="block text-xs text-slate-900 mt-1">جارٍ التحقق...</strong></div>
+                    <div class="rounded-2xl border border-violet-100 bg-violet-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-violet-700 flex items-center justify-center mb-2"><i class="fa-solid fa-cloud"></i></span><p class="text-[9px] text-violet-800 font-bold">حجم بيانات النظام السحابية</p><strong id="data-usage-cloud" class="block text-xs text-slate-900 mt-1">جارٍ التحقق...</strong></div>
                     <div class="rounded-2xl border border-emerald-100 bg-emerald-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-emerald-700 flex items-center justify-center mb-2"><i class="fa-solid fa-database"></i></span><p class="text-[9px] text-emerald-800 font-bold">حجم بيانات المنظومة الحالية بصيغة JSON</p><strong id="data-usage-state" class="block text-xs text-slate-900 mt-1">${formatStorageSize(stateSize)}</strong></div>
-                    <div class="rounded-2xl border border-amber-100 bg-amber-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-amber-700 flex items-center justify-center mb-2"><i class="fa-solid fa-boxes-stacked"></i></span><p class="text-[9px] text-amber-800 font-bold">سعة الخطة السحابية المجانية</p><strong class="block text-xs text-slate-900 mt-1">5 GB (D1) / 10 GB (R2)</strong></div>
+                    <div class="rounded-2xl border border-amber-100 bg-amber-50 p-3"><span class="w-8 h-8 rounded-xl bg-white text-amber-700 flex items-center justify-center mb-2"><i class="fa-solid fa-boxes-stacked"></i></span><p class="text-[9px] text-amber-800 font-bold">إجمالي التخزين المحلي لهذا الموقع</p><strong id="data-usage-total-local" class="block text-xs text-slate-900 mt-1">${formatStorageSize(totalLocalSize)}</strong></div>
                 </div>
-                <div class="rounded-2xl border border-slate-200 bg-white p-3"><div class="flex items-center justify-between gap-2"><b class="text-[10px] text-slate-800">حالة الاتصال بـ Cloudflare</b><span id="data-usage-cloud-status" class="text-[9px] text-slate-500">جارٍ التحقق...</span></div><p id="data-usage-cloud-updated" class="text-[9px] text-slate-400 mt-2">يتم تقسيم البيانات تلقائياً لدعم أحجام تتجاوز 100 ميغابايت بدون قيود.</p><button type="button" onclick="refreshCloudDataUsage()" class="mt-3 w-full bg-slate-900 text-amber-400 rounded-xl py-2.5 text-[10px] font-black"><i class="fa-solid fa-rotate ml-1"></i>تحديث بيانات التخزين السحابي</button></div>
-                <p class="text-[9px] leading-relaxed text-slate-500">تم إلغاء الربط مع قاعدة البيانات السابقة (Supabase). لتفعيل المزامنة السحابية على Cloudflare، ضع رابط الـ Worker الخاص بك في المتغير CLOUDFLARE_WORKER_URL داخل ملف HTML.</p>
+                <div class="rounded-2xl border border-slate-200 bg-white p-3"><div class="flex items-center justify-between gap-2"><b class="text-[10px] text-slate-800">حالة قراءة السجل السحابي</b><span id="data-usage-cloud-status" class="text-[9px] text-slate-500">جارٍ الاتصال بقاعدة البيانات...</span></div><p id="data-usage-cloud-updated" class="text-[9px] text-slate-400 mt-2">يتم قياس حجم سجل بيانات هذا النظام فقط.</p><button type="button" onclick="refreshCloudDataUsage()" class="mt-3 w-full bg-slate-900 text-amber-400 rounded-xl py-2.5 text-[10px] font-black"><i class="fa-solid fa-rotate ml-1"></i>تحديث بيانات التخزين السحابي</button></div>
+                <p class="text-[9px] leading-relaxed text-slate-500">النظام متصل بقاعدة بيانات Cloudflare السحابية (schooldb.ly4918934.workers.dev) مع دعم ضغط وتجزئة الجداول لتخزين بيانات تتجاوز 100 ميغابايت بسلاسة.</p>
             </div>`;
             refreshCloudDataUsage();
         }
@@ -5044,30 +5017,25 @@
             const cloudStatus = document.getElementById('data-usage-cloud-status');
             const cloudUpdated = document.getElementById('data-usage-cloud-updated');
             if (!cloudSize || !cloudStatus) return;
-            if (!isCloudflareConfigured()) {
-                cloudSize.textContent = 'غير مربوط بعد';
-                cloudStatus.textContent = 'بانتظار رابط Worker';
-                if (cloudUpdated) cloudUpdated.textContent = 'تم فصل قاعدة البيانات السابقة. أضف رابط Cloudflare Worker في الكود للبدء بالمزامنة.';
-                return;
-            }
             cloudSize.textContent = 'جارٍ التحقق...';
             cloudStatus.textContent = 'جارٍ الاتصال بـ Cloudflare...';
             try {
-                const row = await readCloudflareRecord();
-                if (!row || row.data == null) {
-                    cloudSize.textContent = '0 بايت';
-                    cloudStatus.textContent = 'متصل (السجل فارغ)';
-                    if (cloudUpdated) cloudUpdated.textContent = 'الاتصال بـ Cloudflare يعمل بنجاح، ولم يُرفع أي سجل بعد.';
+                const record = await readCloudflareRecord();
+                if (!record || record.data == null) {
+                    cloudSize.textContent = 'غير متاح';
+                    cloudStatus.textContent = 'لم يُعثر على سجل سحابي';
+                    if (cloudUpdated) cloudUpdated.textContent = 'لا يوجد سجل بيانات مقروء في قاعدة بيانات Cloudflare حالياً.';
                     return;
                 }
-                const bytes = row.totalBytes || getStorageByteLength(typeof row.data === 'string' ? row.data : JSON.stringify(row.data));
-                cloudSize.textContent = formatStorageSize(bytes);
-                cloudStatus.textContent = 'متصل بنجاح';
-                if (cloudUpdated) cloudUpdated.textContent = `آخر تحديث مسجل في Cloudflare: ${row.updated_at ? new Date(row.updated_at).toLocaleString('ar-IQ') : 'غير محدد'}.`;
+                const actualBytes = record.rawBytes || getStorageByteLength(JSON.stringify(record.data));
+                const chunksInfo = (record.totalChunks && record.totalChunks > 1) ? ` (${record.totalChunks} حزم)` : '';
+                cloudSize.textContent = formatStorageSize(actualBytes) + chunksInfo;
+                cloudStatus.textContent = 'متصل بـ Cloudflare';
+                if (cloudUpdated) cloudUpdated.textContent = `آخر تحديث في Cloudflare: ${record.updated_at ? new Date(record.updated_at).toLocaleString('ar-IQ') : 'غير محدد'} | السعة المدعومة: +100 ميغابايت.`;
             } catch (error) {
                 cloudSize.textContent = 'غير متاح حالياً';
                 cloudStatus.textContent = 'تعذر الاتصال';
-                if (cloudUpdated) cloudUpdated.textContent = 'تعذر قراءة السجل السحابي من Cloudflare الآن. تم الاحتفاظ بحجم البيانات المحلية.';
+                if (cloudUpdated) cloudUpdated.textContent = 'تعذر قراءة السجل السحابي من Cloudflare الآن. تم الاحتفاظ بحجم البيانات المحلية، ويمكن إعادة المحاولة عند توفر الاتصال.';
             }
         }
 
@@ -5916,8 +5884,7 @@
                     term1Month1: "", term1Month2: "", term1Month3: "",
                     midyearMode: "direct", midyearDirect: "", midyearWritten: "", midyearOral: "", midyearMonth1: "", midyearMonth2: "",
                     term2Month1: "", term2Month2: "", term2Month3: "", finalExam: "",
-                    attendanceCount: 0,
-                    attendanceBaseCount: 0,
+                    attendanceCount: 0, 
                     absenceCount: 0,
                     excusedCount: 0,
                     absenceLog: [],
@@ -6008,7 +5975,7 @@
                         term1Month1: "", term1Month2: "", term1Month3: "",
                         midyearMode: "direct", midyearDirect: "", midyearWritten: "", midyearOral: "", midyearMonth1: "", midyearMonth2: "",
                         term2Month1: "", term2Month2: "", term2Month3: "", finalExam: "",
-                        attendanceCount: 0, attendanceBaseCount: 0, absenceCount: 0, excusedCount: 0,
+                        attendanceCount: 0, absenceCount: 0, excusedCount: 0,
                         absenceLog: [],
                         behaviorLog: []
                     });
@@ -6124,7 +6091,7 @@
             const role = (document.getElementById('login-role') || {}).value || 'student';
             const code = String((document.getElementById('login-code') || {}).value || '').trim().toUpperCase();
             const error = document.getElementById('login-error');
-            if (cloudIsLoading) {
+            if (cloudDbIsLoading) {
                 if (error) { error.textContent = 'جاري تحميل بيانات قاعدة البيانات؛ حاول الدخول بعد اكتمال التحميل.'; error.classList.remove('hidden'); }
                 return;
             }
@@ -6235,12 +6202,8 @@
                 studentPortalSubjectContext = null;
                 content = `<div class="bg-gradient-to-r from-slate-900 to-indigo-950 rounded-3xl p-4 text-white mb-3"><p class="text-[10px] text-amber-300 font-bold">أهلاً بك</p><h3 class="text-lg font-black mt-1">${escapeHtml(st.name)}</h3><p class="text-[10px] text-slate-300 mt-1">${escapeHtml(st.class)} · شعبة ${escapeHtml(st.section)} · ${escapeHtml(st.subject || 'المادة غير محددة')}</p></div><div class="space-y-3"><section class="bg-white rounded-2xl border p-3"><h4 class="font-black text-sm text-indigo-800 mb-2">درجة الفصل الأول</h4><div class="flex justify-between items-center rounded-xl bg-indigo-50 border border-indigo-100 p-3 mb-2"><span class="text-xs font-bold text-indigo-900">المعدل للفصل الأول</span><b class="text-sm text-indigo-900">${g.term1===null?'—':escapeHtml(gradeDisplay(g.term1))} / 100</b></div><div class="space-y-2">${monthly('term1')}</div></section><section class="bg-white rounded-2xl border p-3"><h4 class="font-black text-sm text-violet-800 mb-2">نصف السنة</h4><div class="flex justify-between rounded-xl bg-slate-50 border p-3"><span class="text-xs font-bold">درجة نصف السنة</span><b class="text-sm">${midValue===null?'—':escapeHtml(gradeDisplay(roundGradeResult(midValue)))}</b></div></section><section class="bg-white rounded-2xl border p-3"><h4 class="font-black text-sm text-sky-800 mb-2">درجة الفصل الثاني</h4><div class="flex justify-between items-center rounded-xl bg-sky-50 border border-sky-100 p-3 mb-2"><span class="text-xs font-bold text-sky-900">المعدل للفصل الثاني</span><b class="text-sm text-sky-900">${g.term2===null?'—':escapeHtml(gradeDisplay(g.term2))} / 100</b></div><div class="space-y-2">${monthly('term2')}</div></section><section class="bg-white rounded-2xl border border-amber-100 p-3"><h4 class="font-black text-sm text-amber-800 mb-2">السعي السنوي</h4><div class="flex justify-between items-center rounded-xl bg-amber-50 border border-amber-100 p-3"><span class="text-xs font-bold">درجة السعي</span><b class="text-sm text-amber-900">${g.annual===null?'—':escapeHtml(gradeDisplay(g.annual))} / 100</b></div></section></div>${g.exempt?'<p class="mt-3 rounded-xl bg-emerald-50 border border-emerald-100 text-emerald-800 p-3 text-sm font-black text-center">مبروك انت معفو</p>':''}`;
             } else if (activeStudentSection === 'attendance') {
-                const sessionMetrics = getReportSessionMetrics(st, 'all');
-                const attendanceMetrics = sessionMetrics.hasApplicableSessions ? sessionMetrics : getLegacyStudentAttendanceMetrics(st);
-                const logs = (sessionMetrics.hasApplicableSessions ? sessionMetrics.attendanceLogs : (Array.isArray(st.absenceLog) ? st.absenceLog : []))
-                    .filter(log => log && (log.status === 'غائب' || log.status === 'مجاز'))
-                    .slice().sort((a,b)=>String(b.date||'').localeCompare(String(a.date||'')));
-                content = `<div class="grid grid-cols-3 gap-2 mb-3"><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الحضور</p><b class="text-xl text-emerald-700">${attendanceMetrics.attendanceCount}</b></div><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الغياب</p><b class="text-xl text-rose-700">${attendanceMetrics.absentCount}</b></div><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الإجازات</p><b class="text-xl text-amber-700">${attendanceMetrics.excusedCount}</b></div></div><div class="bg-white rounded-2xl p-3 border border-slate-200"><h4 class="font-black text-xs mb-2">سجل الغياب والإجازات</h4>${logs.length?logs.map(log=>`<div class="flex justify-between border-b last:border-0 py-2 text-[10px]"><span>${escapeHtml(log.date||'')}</span><b class="${log.status==='مجاز'?'text-amber-700':'text-rose-700'}">${escapeHtml(log.status||'غائب')}</b></div>`).join(''):'<p class="text-xs text-slate-400 text-center py-3">لا توجد سجلات غياب مسجلة</p>'}</div>`;
+                const logs = Array.isArray(st.absenceLog)?st.absenceLog.slice().sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))):[];
+                content = `<div class="grid grid-cols-3 gap-2 mb-3"><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الحضور</p><b class="text-xl text-emerald-700">${Number(st.attendanceCount)||0}</b></div><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الغياب</p><b class="text-xl text-rose-700">${Number(st.absenceCount)||0}</b></div><div class="bg-white rounded-2xl border p-3 text-center"><p class="text-[10px] text-slate-500">الإجازات</p><b class="text-xl text-amber-700">${Number(st.excusedCount)||0}</b></div></div><div class="bg-white rounded-2xl p-3 border border-slate-200"><h4 class="font-black text-xs mb-2">سجل الغياب والإجازات</h4>${logs.length?logs.map(log=>`<div class="flex justify-between border-b last:border-0 py-2 text-[10px]"><span>${escapeHtml(log.date||'')}</span><b class="${log.status==='مجاز'?'text-amber-700':'text-rose-700'}">${escapeHtml(log.status||'غائب')}</b></div>`).join(''):'<p class="text-xs text-slate-400 text-center py-3">لا توجد سجلات غياب مسجلة</p>'}</div>`;
             } else if (activeStudentSection === 'behavior') {
                 const logs = (appState.behaviorSessions || []).filter(session => Object.prototype.hasOwnProperty.call(session.records || {}, String(st.id)) && String((session.records || {})[String(st.id)] || '').trim()).map(session => ({ mark: session.records[String(st.id)], date: session.date || '', subject: session.subject || '', stage: session.className || session.class || st.class, section: session.section || st.section, studyType: session.studyType || st.studyType || 'صباحي' })).sort((a,b)=>String(b.date||'').localeCompare(String(a.date||'')));
                 const latestBehaviorMark = logs.length ? logs[0].mark : 'غير مسجل';
@@ -6532,7 +6495,7 @@
 
         function renderDailyGradesTab(container) {
             const classOptions = `<option value="all">جميع الصفوف والشعب</option>` + appState.classes.map(c=>`<option value="${escapeHtml(c.name)} - ${escapeHtml(c.section)} - ${escapeHtml(c.studyType||'صباحي')}">${escapeHtml(c.name)} (شعبة ${escapeHtml(c.section)} - ${escapeHtml(c.studyType||'صباحي')})</option>`).join('');
-            container.innerHTML = `<div class="space-y-3"><div class="bg-gradient-to-r from-slate-900 to-indigo-950 text-white rounded-3xl p-4"><div class="flex items-center gap-3"><div class="w-11 h-11 rounded-2xl bg-amber-400/15 text-amber-300 flex items-center justify-center text-xl"><i class="fa-solid fa-clipboard-check"></i></div><div><h3 class="font-black text-sm">درجة اليومي</h3><p class="text-[10px] text-slate-300 mt-1">أضف عدة درجات للطالب عبر تواريخ مختلفة أو في التاريخ نفسه</p></div></div></div><div class="bg-white border border-slate-200 rounded-3xl p-3.5 space-y-3"><div><label class="block text-[10px] font-black mb-1">الصف والشعبة</label><select id="daily-class-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2.5 text-xs font-bold">${classOptions}</select></div><div class="grid grid-cols-2 gap-2"><div><label class="block text-[10px] font-black mb-1">الفصل</label><select id="daily-term-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"><option value="term1">الفصل الأول</option><option value="term2">الفصل الثاني</option></select></div><div><label class="block text-[10px] font-black mb-1">الشهر</label><select id="daily-month-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"><option value="1">الأول</option><option value="2">الثاني</option></select></div><div class="col-span-2"><label class="block text-[10px] font-black mb-1">تاريخ الدرجة الجديدة</label><input id="daily-date-select" type="date" value="${new Date().toISOString().slice(0,10)}" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"></div><div class="col-span-2"><label class="block text-[10px] font-black mb-1">الدرجة القصوى</label><select id="daily-max-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"><option value="5">5 درجات</option><option value="10">10 درجات</option><option value="15">15 درجة</option><option value="20">20 درجة</option></select></div></div><div><label class="block text-[10px] font-black mb-1">بحث عن اسم الطالب</label><input id="daily-student-search" type="search" oninput="renderDailyGradeStudents()" placeholder="اكتب اسم الطالب للبحث..." class="w-full bg-slate-50 border rounded-xl p-2.5 text-xs font-bold"></div></div><div id="daily-grade-students" class="space-y-2"></div></div>`;
+            container.innerHTML = `<div class="space-y-3"><div class="bg-gradient-to-r from-slate-900 to-indigo-950 text-white rounded-3xl p-4"><div class="flex items-center gap-3"><div class="w-11 h-11 rounded-2xl bg-amber-400/15 text-amber-300 flex items-center justify-center text-xl"><i class="fa-solid fa-clipboard-check"></i></div><div><h3 class="font-black text-sm">درجة اليومي</h3><p class="text-[10px] text-slate-300 mt-1">أضف عدة درجات للطالب عبر تواريخ مختلفة أو في التاريخ نفسه</p></div></div></div><div class="bg-white border border-slate-200 rounded-3xl p-3.5 space-y-3"><div><label class="block text-[10px] font-black mb-1">الصف والشعبة</label><select id="daily-class-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2.5 text-xs font-bold">${classOptions}</select></div><div class="grid grid-cols-2 gap-2"><div><label class="block text-[10px] font-black mb-1">الفصل</label><select id="daily-term-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"><option value="term1">الفصل الأول</option><option value="term2">الفصل الثاني</option></select></div><div><label class="block text-[10px] font-black mb-1">الشهر</label><select id="daily-month-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"><option value="1">الأول</option><option value="2">الثاني</option></select></div><div class="col-span-2"><label class="block text-[10px] font-black mb-1">تاريخ الدرجة الجديدة</label><input id="daily-date-select" type="date" value="${new Date().toISOString().slice(0,10)}" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"></div><div class="col-span-2"><label class="block text-[10px] font-black mb-1">الدرجة القصوى</label><select id="daily-max-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"><option value="5">5 درجات</option><option value="10">10 درجات</option></select></div></div><div><label class="block text-[10px] font-black mb-1">بحث عن اسم الطالب</label><input id="daily-student-search" type="search" oninput="renderDailyGradeStudents()" placeholder="اكتب اسم الطالب للبحث..." class="w-full bg-slate-50 border rounded-xl p-2.5 text-xs font-bold"></div></div><div id="daily-grade-students" class="space-y-2"></div></div>`;
             renderDailyGradeStudents();
         }
 
@@ -6617,7 +6580,7 @@
             if (!record) { showToast('تعذر العثور على درجة اليومي', 'error'); return; }
             const st = appState.students.find(s => String(s.id) === String(record.studentId));
             currentDailyGradeEditContext = { recordId: String(record.id), studentId: String(record.studentId), term: record.term, month: String(record.month) };
-            openDailyGradeModal('تعديل درجة اليومي', `<div class="space-y-3"><div class="bg-slate-50 border rounded-2xl p-3"><p class="text-[10px] text-slate-500">اسم الطالب</p><h4 class="font-black text-sm text-slate-800 mt-1">${escapeHtml(st?.name || record.studentName || '')}</h4><p class="text-[10px] text-slate-500 mt-1">${record.term === 'term1' ? 'الفصل الأول' : 'الفصل الثاني'} · الشهر ${String(record.month) === '1' ? 'الأول' : 'الثاني'} · ${escapeHtml(record.date || '')}</p></div><div><label class="block text-[10px] font-black mb-1">الدرجة</label><input id="daily-grade-edit-mark" type="number" inputmode="decimal" min="0" max="${Number(record.maxMark)||5}" step="0.5" value="${escapeHtml(record.mark)}" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-black"></div><div><label class="block text-[10px] font-black mb-1">الدرجة القصوى</label><select id="daily-grade-edit-max" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-bold"><option value="5" ${Number(record.maxMark) === 5 ? 'selected' : ''}>5 درجات</option><option value="10" ${Number(record.maxMark) === 10 ? 'selected' : ''}>10 درجات</option><option value="15" ${Number(record.maxMark) === 15 ? 'selected' : ''}>15 درجة</option><option value="20" ${Number(record.maxMark) === 20 ? 'selected' : ''}>20 درجة</option></select></div><div><label class="block text-[10px] font-black mb-1">تاريخ الدرجة</label><input id="daily-grade-edit-date" type="date" value="${escapeHtml(record.date || '')}" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-bold"></div></div>`, 'edit_daily_grade');
+            openDailyGradeModal('تعديل درجة اليومي', `<div class="space-y-3"><div class="bg-slate-50 border rounded-2xl p-3"><p class="text-[10px] text-slate-500">اسم الطالب</p><h4 class="font-black text-sm text-slate-800 mt-1">${escapeHtml(st?.name || record.studentName || '')}</h4><p class="text-[10px] text-slate-500 mt-1">${record.term === 'term1' ? 'الفصل الأول' : 'الفصل الثاني'} · الشهر ${String(record.month) === '1' ? 'الأول' : 'الثاني'} · ${escapeHtml(record.date || '')}</p></div><div><label class="block text-[10px] font-black mb-1">الدرجة</label><input id="daily-grade-edit-mark" type="number" inputmode="decimal" min="0" max="${Number(record.maxMark)||5}" step="0.5" value="${escapeHtml(record.mark)}" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-black"></div><div><label class="block text-[10px] font-black mb-1">الدرجة القصوى</label><select id="daily-grade-edit-max" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-bold"><option value="5" ${Number(record.maxMark) === 5 ? 'selected' : ''}>5 درجات</option><option value="10" ${Number(record.maxMark) === 10 ? 'selected' : ''}>10 درجات</option></select></div><div><label class="block text-[10px] font-black mb-1">تاريخ الدرجة</label><input id="daily-grade-edit-date" type="date" value="${escapeHtml(record.date || '')}" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-bold"></div></div>`, 'edit_daily_grade');
             const markInput = document.getElementById('daily-grade-edit-mark');
             const maxInput = document.getElementById('daily-grade-edit-max');
             if (markInput && maxInput) { markInput.max = maxInput.value; maxInput.onchange = () => { markInput.max = maxInput.value; }; }
@@ -6697,146 +6660,6 @@
             const blob=new Blob([csv],{type:'text/csv;charset=utf-8;'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);showToast('تم تصدير التقرير بصيغة CSV');
         }
 
-        function isStandaloneIOSApp() {
-            return window.navigator.standalone === true ||
-                (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
-        }
-
-        function loadScriptOnce(src, globalCheck) {
-            if (globalCheck()) return Promise.resolve();
-            return new Promise((resolve, reject) => {
-                const existing = Array.from(document.scripts).find(script => script.src === src);
-                if (existing && existing.dataset.loading === 'true') {
-                    existing.addEventListener('load', resolve, { once: true });
-                    existing.addEventListener('error', () => reject(new Error('تعذر تحميل مكتبة التصدير')), { once: true });
-                    return;
-                }
-                if (existing) existing.remove();
-                const script = document.createElement('script');
-                script.src = src;
-                script.async = true;
-                script.dataset.loading = 'true';
-                script.onload = () => { script.dataset.loading = 'false'; resolve(); };
-                script.onerror = () => { script.remove(); reject(new Error('تعذر تحميل مكتبة التصدير')); };
-                document.head.appendChild(script);
-            });
-        }
-
-        async function ensurePdfLibraries() {
-            await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js', () => typeof window.html2canvas === 'function');
-            await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js', () => Boolean(window.jspdf && window.jspdf.jsPDF));
-        }
-
-        async function exportReportToPDF() {
-            let captureHost = null;
-            try {
-                await ensurePdfLibraries();
-                if (document.fonts && document.fonts.ready) await document.fonts.ready;
-                const source = document.getElementById('modal-box');
-                if (!source) throw new Error('لا توجد صفحة تقرير مفتوحة للتصدير');
-
-                captureHost = document.createElement('div');
-                captureHost.setAttribute('dir', 'rtl');
-                captureHost.style.cssText = 'position:fixed;left:-20000px;top:0;width:794px;z-index:-1;background:#ffffff;color:#111827;direction:rtl;';
-                const pdfStyle = document.createElement('style');
-                pdfStyle.textContent = `
-                    .print-only-header,.print-body-title-block{display:block!important}
-                    .print-info-strip{display:flex!important;width:100%!important;box-sizing:border-box!important;justify-content:space-between!important;align-items:center!important;padding:6px 12px!important;margin:10px 0!important;border:1.5px solid #0f172a!important;background:#f8fafc!important;color:#0f172a!important;font-weight:700!important}
-                    .print-top-right-meta,.print-top-right-meta *{font-size:11pt!important;font-weight:700!important;line-height:1.4!important;white-space:normal!important}
-                    table{width:100%!important;border-collapse:collapse!important;font-size:10pt!important;margin-top:6px!important}
-                    th,td{border:1px solid #0f172a!important;padding:6px 8px!important;color:#111827!important}
-                    th{background:#f1f5f9!important;font-weight:700!important}
-                `;
-                captureHost.appendChild(pdfStyle);
-                const clone = source.cloneNode(true);
-                clone.style.cssText += ';width:794px;max-width:none;max-height:none;height:auto;overflow:visible;transform:none;box-shadow:none;border:0;border-radius:0;background:#fff;margin:0;padding:24px;';
-                clone.querySelectorAll('.no-print,.print-hidden-control,.modal-footer-btns,button,input,select,textarea').forEach(node => node.remove());
-                clone.querySelectorAll('.print-only-header,.print-body-title-block').forEach(node => { node.style.display = 'block'; });
-                const clonedBody = clone.querySelector('#modal-body');
-                if (clonedBody) clonedBody.style.cssText += ';height:auto;max-height:none;overflow:visible;padding:0;';
-                clone.querySelectorAll('table').forEach(table => {
-                    table.style.width = '100%';
-                    table.style.borderCollapse = 'collapse';
-                });
-                captureHost.appendChild(clone);
-                document.body.appendChild(captureHost);
-
-                const canvas = await window.html2canvas(clone, {
-                    scale: 1.6,
-                    backgroundColor: '#ffffff',
-                    useCORS: true,
-                    allowTaint: false,
-                    logging: false,
-                    width: 794,
-                    windowWidth: 794,
-                    scrollX: 0,
-                    scrollY: 0
-                });
-                if (!canvas.width || !canvas.height) throw new Error('تعذر تجهيز صورة التقرير');
-
-                const { jsPDF } = window.jspdf;
-                const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4', compress: true });
-                const pageWidth = 210;
-                const pageHeight = 297;
-                const margin = 8;
-                const contentWidth = pageWidth - margin * 2;
-                const contentHeight = pageHeight - margin * 2;
-                const sliceHeight = Math.max(1, Math.floor(canvas.width * contentHeight / contentWidth));
-                let pageIndex = 0;
-                for (let y = 0; y < canvas.height; y += sliceHeight) {
-                    const partHeight = Math.min(sliceHeight, canvas.height - y);
-                    const pageCanvas = document.createElement('canvas');
-                    pageCanvas.width = canvas.width;
-                    pageCanvas.height = partHeight;
-                    const context = pageCanvas.getContext('2d');
-                    context.fillStyle = '#ffffff';
-                    context.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
-                    context.drawImage(canvas, 0, y, canvas.width, partHeight, 0, 0, canvas.width, partHeight);
-                    const imageData = pageCanvas.toDataURL('image/jpeg', 0.92);
-                    const renderedHeight = partHeight * contentWidth / canvas.width;
-                    if (pageIndex > 0) pdf.addPage();
-                    pdf.addImage(imageData, 'JPEG', margin, margin, contentWidth, renderedHeight, undefined, 'FAST');
-                    pageCanvas.width = 1;
-                    pageCanvas.height = 1;
-                    pageIndex++;
-                }
-
-                const filename = `school_report_${new Date().toISOString().slice(0, 10)}.pdf`;
-                const blob = pdf.output('blob');
-                const file = new File([blob], filename, { type: 'application/pdf' });
-                if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
-                    await navigator.share({ files: [file], title: 'تقرير المنظومة المدرسية' });
-                    showToast('تم إنشاء ملف PDF وفتح قائمة المشاركة');
-                } else {
-                    const url = URL.createObjectURL(blob);
-                    const link = document.createElement('a');
-                    link.href = url;
-                    link.download = filename;
-                    link.style.display = 'none';
-                    document.body.appendChild(link);
-                    link.click();
-                    link.remove();
-                    setTimeout(() => URL.revokeObjectURL(url), 60000);
-                    showToast('تم إنشاء ملف PDF');
-                }
-            } catch (error) {
-                console.error('PDF export error:', error);
-                if (error && error.name === 'AbortError') return;
-                showToast('تعذر إنشاء PDF داخل التطبيق؛ تحقق من الاتصال بالإنترنت ثم أعد المحاولة', 'error');
-            } finally {
-                if (captureHost && captureHost.parentNode) captureHost.remove();
-            }
-        }
-
-        function handleReportPrint() {
-            // وضع الاختصار (Standalone) في iOS لا يتعامل دائماً مع window.print؛ لذلك ننشئ PDF مباشرة.
-            if (isStandaloneIOSApp()) {
-                exportReportToPDF();
-                return;
-            }
-            window.print();
-        }
-
         function showToast(msg, type = "success") {
             const toast = document.getElementById('toast');
             document.getElementById('toast-msg').innerText = msg;
@@ -6849,32 +6672,24 @@
         }
 
         window.onload = async function() {
-            const localCandidates = [];
             try {
                 const cached = localStorage.getItem('sp_academic_local_data');
                 if (cached) {
                     const parsed = JSON.parse(cached);
-                    if (parsed && Array.isArray(parsed.students) && Array.isArray(parsed.classes)) localCandidates.push(parsed);
+                    if (parsed && parsed.students) {
+                        appState = parsed;
+                        delete appState.supabaseConfig;
+                        delete appState.googleConfig;
+                        normalizeAppState();
+                    }
                 }
             } catch(e) {
                 console.warn('Local storage cache read error:', e);
             }
-            const indexedSnapshot = await readIndexedBackup();
-            if (indexedSnapshot && Array.isArray(indexedSnapshot.students) && Array.isArray(indexedSnapshot.classes)) localCandidates.push(indexedSnapshot);
-            if (localCandidates.length) {
-                localCandidates.sort((a, b) => getSnapshotTimestamp(b) - getSnapshotTimestamp(a));
-                appState = localCandidates[0];
-                delete appState.supabaseConfig;
-                delete appState.googleConfig;
-                // ترحيل النسخ القديمة التي لم تكن تحمل وقت آخر تعديل: اعتبر نسخة هذا الجهاز مرجعاً
-                // أولياً حتى لا تستبدلها نسخة سحابية قديمة بسبب فشل المزامنة في الإصدار السابق.
-                if (!getSnapshotTimestamp(appState)) appState.__localUpdatedAt = new Date().toISOString();
-                normalizeAppState();
-            }
 
             normalizeAppState();
             cleanupExpiredStudentMessages();
-            // Keep local backup immediately, then load the shared Cloudflare record if configured.
+            // Keep local backup immediately, then load the shared Cloudflare record before normal use.
             persistLocalState(false);
             const app = document.getElementById('main-app-container'); if(app) app.style.display = 'none';
             const login = document.getElementById('login-screen'); if(login) login.style.display = 'flex';
