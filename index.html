@@ -558,6 +558,7 @@
             ],
             attendanceRecord: {},
             dailyGrades: [],
+            dailyGradeSettings: { maxMark: 5 },
             studentNotes: [],
             homeworkRecords: [],
             studentActivities: [],
@@ -636,6 +637,9 @@
             appState.schedule = Array.isArray(appState.schedule) ? appState.schedule : [];
             appState.savedSessions = Array.isArray(appState.savedSessions) ? appState.savedSessions : [];
             appState.dailyGrades = Array.isArray(appState.dailyGrades) ? appState.dailyGrades : [];
+            appState.dailyGradeSettings = appState.dailyGradeSettings && typeof appState.dailyGradeSettings === 'object' ? appState.dailyGradeSettings : {};
+            const savedDailyMax = Number(appState.dailyGradeSettings.maxMark);
+            appState.dailyGradeSettings.maxMark = Number.isFinite(savedDailyMax) && savedDailyMax > 0 ? savedDailyMax : 5;
             appState.studentNotes = Array.isArray(appState.studentNotes) ? appState.studentNotes : [];
             appState.homeworkRecords = Array.isArray(appState.homeworkRecords) ? appState.homeworkRecords : [];
             appState.studentActivities = Array.isArray(appState.studentActivities) ? appState.studentActivities : [];
@@ -3488,6 +3492,94 @@
             });
         }
 
+        // طباعة التقارير: على iPhone/iPad نفتح نسخة مستقلة في Safari لأن
+        // window.print() قد لا يستجيب داخل تطبيقات PWA المثبتة على الشاشة الرئيسية.
+        function printCurrentReport() {
+            const reportBody = document.getElementById('modal-body');
+            if (!reportBody) { window.print(); return; }
+
+            const ua = navigator.userAgent || '';
+            const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+            if (!isIOS) { window.print(); return; }
+
+            // يجب فتح النافذة مباشرة داخل حدث النقر حتى يسمح Safari بها.
+            let printWindow = null;
+            try { printWindow = window.open('about:blank', '_blank'); } catch (e) {}
+            if (!printWindow) {
+                showToast('تعذر فتح نافذة الطباعة. اسمح بفتح النوافذ المنبثقة ثم أعد المحاولة.', 'error');
+                try { window.print(); } catch (e) {}
+                return;
+            }
+
+            const title = document.getElementById('modal-title')?.textContent || 'تقرير مدرسي';
+            const safeTitle = String(title).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+            const headMarkup = document.head.innerHTML;
+            const reportMarkup = reportBody.innerHTML;
+            const baseHref = String(document.baseURI || location.href).replace(/"/g, '&quot;');
+
+            const printableDocument = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<base href="${baseHref}">
+${headMarkup}
+<title>${safeTitle}</title>
+<style>
+html,body{min-height:100%;background:#fff!important;color:#111827!important;font-family:'Cairo',sans-serif!important}
+body{display:block!important;margin:0!important;padding:14px!important;direction:rtl!important}
+.print-toolbar{display:flex;justify-content:center;gap:8px;padding:10px;margin:0 auto 12px;max-width:900px;background:#f1f5f9;border-radius:12px;font-family:'Cairo',sans-serif}
+.print-toolbar button{background:#0f172a;color:#fbbf24;border:0;border-radius:9px;padding:10px 18px;font-weight:800;font-family:inherit}
+.print-document{max-width:1000px;margin:0 auto;background:#fff}
+#print-report-title{display:block;text-align:center;font-size:17px;font-weight:900;margin:0 0 12px;color:#0f172a}
+#modal-body{overflow:visible!important;max-height:none!important;padding:0!important;width:100%!important}
+#modal-body .overflow-x-auto{overflow:visible!important}
+#modal-body table{width:100%!important;border-collapse:collapse!important}
+@media print{
+ html,body{background:#fff!important;color:#000!important;margin:0!important;padding:0!important;height:auto!important;min-height:0!important;display:block!important}
+ body{padding:0!important}
+ .print-toolbar,.no-print,button,.print-hidden-control{display:none!important}
+ .print-document{max-width:none!important;margin:0!important}
+ #print-report-title{margin:0 0 8px!important;color:#000!important}
+ #modal-body{overflow:visible!important;max-height:none!important;padding:0!important}
+ #modal-body .overflow-x-auto{overflow:visible!important}
+ #modal-body table{width:100%!important;border-collapse:collapse!important;table-layout:auto!important}
+ #modal-body th,#modal-body td{border:1px solid #0f172a!important;padding:5px 6px!important;color:#000!important}
+ .print-only-header{display:block!important}
+ @page{size:A4;margin:12mm 10mm}
+}
+</style>
+</head>
+<body>
+<div class="print-toolbar"><button type="button" onclick="window.focus();window.print()">طباعة / حفظ PDF</button><span style="align-self:center;font-size:12px;color:#475569">عند ظهور نافذة الطباعة اختر مشاركة أو حفظ PDF على iPhone.</span></div>
+<main class="print-document">
+<h1 id="print-report-title">${safeTitle}</h1>
+<div id="modal-body">${reportMarkup}</div>
+</main>
+<script>
+(function(){
+ function startPrint(){setTimeout(function(){try{window.focus();window.print();}catch(e){}},650);}
+ window.addEventListener('load',function(){
+   if(document.fonts && document.fonts.ready){document.fonts.ready.then(startPrint).catch(startPrint);}
+   else startPrint();
+ },{once:true});
+})();
+<\/script>
+</body>
+</html>`;
+
+            try {
+                printWindow.document.open();
+                printWindow.document.write(printableDocument);
+                printWindow.document.close();
+                try { printWindow.focus(); } catch (e) {}
+            } catch (e) {
+                try { printWindow.close(); } catch (closeError) {}
+                showToast('تعذر تجهيز نسخة الطباعة. حاول فتح التقرير في Safari.', 'error');
+                try { window.print(); } catch (printError) {}
+            }
+        }
+
         // --- DYNAMIC REPORT GENERATOR FUNCTION ---
         function generateReport(reportKey) {
             activeReportKey = reportKey;
@@ -3557,7 +3649,7 @@
                             <span>التاريخ: ${new Date().toLocaleDateString('ar-IQ')}</span>
                         </div>
                         <div class="flex gap-2">
-                            <button onclick="window.print()" class="bg-slate-900 text-amber-400 px-3 py-1.5 rounded-xl flex items-center gap-1.5 hover:bg-slate-800 font-black shadow-sm transition-all">
+                            <button onclick="printCurrentReport()" class="bg-slate-900 text-amber-400 px-3 py-1.5 rounded-xl flex items-center gap-1.5 hover:bg-slate-800 font-black shadow-sm transition-all">
                                 <i class="fa-solid fa-print"></i> 
                                 <span>طباعة / حفظ PDF</span>
                             </button>
@@ -6495,7 +6587,22 @@
 
         function renderDailyGradesTab(container) {
             const classOptions = `<option value="all">جميع الصفوف والشعب</option>` + appState.classes.map(c=>`<option value="${escapeHtml(c.name)} - ${escapeHtml(c.section)} - ${escapeHtml(c.studyType||'صباحي')}">${escapeHtml(c.name)} (شعبة ${escapeHtml(c.section)} - ${escapeHtml(c.studyType||'صباحي')})</option>`).join('');
-            container.innerHTML = `<div class="space-y-3"><div class="bg-gradient-to-r from-slate-900 to-indigo-950 text-white rounded-3xl p-4"><div class="flex items-center gap-3"><div class="w-11 h-11 rounded-2xl bg-amber-400/15 text-amber-300 flex items-center justify-center text-xl"><i class="fa-solid fa-clipboard-check"></i></div><div><h3 class="font-black text-sm">درجة اليومي</h3><p class="text-[10px] text-slate-300 mt-1">أضف عدة درجات للطالب عبر تواريخ مختلفة أو في التاريخ نفسه</p></div></div></div><div class="bg-white border border-slate-200 rounded-3xl p-3.5 space-y-3"><div><label class="block text-[10px] font-black mb-1">الصف والشعبة</label><select id="daily-class-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2.5 text-xs font-bold">${classOptions}</select></div><div class="grid grid-cols-2 gap-2"><div><label class="block text-[10px] font-black mb-1">الفصل</label><select id="daily-term-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"><option value="term1">الفصل الأول</option><option value="term2">الفصل الثاني</option></select></div><div><label class="block text-[10px] font-black mb-1">الشهر</label><select id="daily-month-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"><option value="1">الأول</option><option value="2">الثاني</option></select></div><div class="col-span-2"><label class="block text-[10px] font-black mb-1">تاريخ الدرجة الجديدة</label><input id="daily-date-select" type="date" value="${new Date().toISOString().slice(0,10)}" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"></div><div class="col-span-2"><label class="block text-[10px] font-black mb-1">الدرجة القصوى</label><select id="daily-max-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"><option value="5">5 درجات</option><option value="10">10 درجات</option></select></div></div><div><label class="block text-[10px] font-black mb-1">بحث عن اسم الطالب</label><input id="daily-student-search" type="search" oninput="renderDailyGradeStudents()" placeholder="اكتب اسم الطالب للبحث..." class="w-full bg-slate-50 border rounded-xl p-2.5 text-xs font-bold"></div></div><div id="daily-grade-students" class="space-y-2"></div></div>`;
+            container.innerHTML = `<div class="space-y-3"><div class="bg-gradient-to-r from-slate-900 to-indigo-950 text-white rounded-3xl p-4"><div class="flex items-center gap-3"><div class="w-11 h-11 rounded-2xl bg-amber-400/15 text-amber-300 flex items-center justify-center text-xl"><i class="fa-solid fa-clipboard-check"></i></div><div><h3 class="font-black text-sm">درجة اليومي</h3><p class="text-[10px] text-slate-300 mt-1">أضف عدة درجات للطالب عبر تواريخ مختلفة أو في التاريخ نفسه</p></div></div></div><div class="bg-white border border-slate-200 rounded-3xl p-3.5 space-y-3"><div><label class="block text-[10px] font-black mb-1">الصف والشعبة</label><select id="daily-class-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2.5 text-xs font-bold">${classOptions}</select></div><div class="grid grid-cols-2 gap-2"><div><label class="block text-[10px] font-black mb-1">الفصل</label><select id="daily-term-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"><option value="term1">الفصل الأول</option><option value="term2">الفصل الثاني</option></select></div><div><label class="block text-[10px] font-black mb-1">الشهر</label><select id="daily-month-select" onchange="renderDailyGradeStudents()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"><option value="1">الأول</option><option value="2">الثاني</option></select></div><div class="col-span-2"><label class="block text-[10px] font-black mb-1">تاريخ الدرجة الجديدة</label><input id="daily-date-select" type="date" value="${new Date().toISOString().slice(0,10)}" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold"></div><div class="col-span-2"><label class="block text-[10px] font-black mb-1">الدرجة القصوى</label><input id="daily-max-select" type="number" inputmode="decimal" min="1" max="1000000" step="0.5" value="${Number(appState.dailyGradeSettings?.maxMark)||5}" onchange="updateDailyGradeMaxMark()" class="w-full bg-slate-50 border rounded-xl p-2 text-xs font-bold" placeholder="مثلاً 10 أو 20 أو أكثر"></div></div><div><label class="block text-[10px] font-black mb-1">بحث عن اسم الطالب</label><input id="daily-student-search" type="search" oninput="renderDailyGradeStudents()" placeholder="اكتب اسم الطالب للبحث..." class="w-full bg-slate-50 border rounded-xl p-2.5 text-xs font-bold"></div></div><div id="daily-grade-students" class="space-y-2"></div></div>`;
+            renderDailyGradeStudents();
+        }
+
+        function updateDailyGradeMaxMark() {
+            const input = document.getElementById('daily-max-select');
+            const value = Number(input?.value);
+            if (!Number.isFinite(value) || value <= 0 || value > 1000000) {
+                const previous = Number(appState.dailyGradeSettings?.maxMark) || 5;
+                if (input) input.value = String(previous);
+                showToast('أدخل درجة قصوى أكبر من صفر ولا تتجاوز مليوناً', 'error');
+                return;
+            }
+            if (!appState.dailyGradeSettings || typeof appState.dailyGradeSettings !== 'object') appState.dailyGradeSettings = {};
+            appState.dailyGradeSettings.maxMark = value;
+            persistLocalState();
             renderDailyGradeStudents();
         }
 
@@ -6512,7 +6619,7 @@
             const classVal = document.getElementById('daily-class-select')?.value || 'all';
             const term = document.getElementById('daily-term-select')?.value || 'term1';
             const month = document.getElementById('daily-month-select')?.value || '1';
-            const max = Number(document.getElementById('daily-max-select')?.value || 5);
+            const max = Number(document.getElementById('daily-max-select')?.value || appState.dailyGradeSettings?.maxMark || 5);
             const query = String(document.getElementById('daily-student-search')?.value || '').trim().toLocaleLowerCase('ar');
             const cls = parseClassSelection(classVal);
             let students = appState.students.filter(st => (classVal === 'all' || (normalizeAcademicText(st.class) === normalizeAcademicText(cls.name) && normalizeAcademicText(st.section) === normalizeAcademicText(cls.section) && normalizeAcademicText(st.studyType || 'صباحي') === normalizeAcademicText(cls.studyType || 'صباحي'))) && (!query || String(st.name || '').toLocaleLowerCase('ar').includes(query)));
@@ -6534,8 +6641,11 @@
             const mark = String(input?.value ?? '').trim();
             const term = document.getElementById('daily-term-select')?.value || 'term1';
             const month = document.getElementById('daily-month-select')?.value || '1';
-            const max = Number(document.getElementById('daily-max-select')?.value || 5);
+            const max = Number(document.getElementById('daily-max-select')?.value || appState.dailyGradeSettings?.maxMark || 5);
+            if (!Number.isFinite(max) || max <= 0) { showToast('حدد الدرجة القصوى أولاً', 'error'); return; }
             if (mark === '' || !Number.isFinite(Number(mark)) || Number(mark) < 0 || Number(mark) > max) { showToast(`أدخل درجة من 0 إلى ${max}`, 'error'); return; }
+            if (!appState.dailyGradeSettings || typeof appState.dailyGradeSettings !== 'object') appState.dailyGradeSettings = {};
+            appState.dailyGradeSettings.maxMark = max;
             const selectedDate = document.getElementById('daily-date-select')?.value || new Date().toISOString().slice(0, 10);
             const data = { id: Date.now() + Math.random(), studentId: st.id, studentName: st.name, class: st.class, section: st.section, studyType: st.studyType || 'صباحي', term, month, maxMark: max, mark: Number(mark), date: selectedDate, createdAt: new Date().toISOString() };
             // كل عملية حفظ تضيف سجلاً مستقلاً؛ لا تُستبدل درجات الطالب السابقة.
@@ -6580,10 +6690,10 @@
             if (!record) { showToast('تعذر العثور على درجة اليومي', 'error'); return; }
             const st = appState.students.find(s => String(s.id) === String(record.studentId));
             currentDailyGradeEditContext = { recordId: String(record.id), studentId: String(record.studentId), term: record.term, month: String(record.month) };
-            openDailyGradeModal('تعديل درجة اليومي', `<div class="space-y-3"><div class="bg-slate-50 border rounded-2xl p-3"><p class="text-[10px] text-slate-500">اسم الطالب</p><h4 class="font-black text-sm text-slate-800 mt-1">${escapeHtml(st?.name || record.studentName || '')}</h4><p class="text-[10px] text-slate-500 mt-1">${record.term === 'term1' ? 'الفصل الأول' : 'الفصل الثاني'} · الشهر ${String(record.month) === '1' ? 'الأول' : 'الثاني'} · ${escapeHtml(record.date || '')}</p></div><div><label class="block text-[10px] font-black mb-1">الدرجة</label><input id="daily-grade-edit-mark" type="number" inputmode="decimal" min="0" max="${Number(record.maxMark)||5}" step="0.5" value="${escapeHtml(record.mark)}" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-black"></div><div><label class="block text-[10px] font-black mb-1">الدرجة القصوى</label><select id="daily-grade-edit-max" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-bold"><option value="5" ${Number(record.maxMark) === 5 ? 'selected' : ''}>5 درجات</option><option value="10" ${Number(record.maxMark) === 10 ? 'selected' : ''}>10 درجات</option></select></div><div><label class="block text-[10px] font-black mb-1">تاريخ الدرجة</label><input id="daily-grade-edit-date" type="date" value="${escapeHtml(record.date || '')}" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-bold"></div></div>`, 'edit_daily_grade');
+            openDailyGradeModal('تعديل درجة اليومي', `<div class="space-y-3"><div class="bg-slate-50 border rounded-2xl p-3"><p class="text-[10px] text-slate-500">اسم الطالب</p><h4 class="font-black text-sm text-slate-800 mt-1">${escapeHtml(st?.name || record.studentName || '')}</h4><p class="text-[10px] text-slate-500 mt-1">${record.term === 'term1' ? 'الفصل الأول' : 'الفصل الثاني'} · الشهر ${String(record.month) === '1' ? 'الأول' : 'الثاني'} · ${escapeHtml(record.date || '')}</p></div><div><label class="block text-[10px] font-black mb-1">الدرجة</label><input id="daily-grade-edit-mark" type="number" inputmode="decimal" min="0" max="${Number(record.maxMark)||5}" step="0.5" value="${escapeHtml(record.mark)}" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-black"></div><div><label class="block text-[10px] font-black mb-1">الدرجة القصوى</label><input id="daily-grade-edit-max" type="number" inputmode="decimal" min="1" max="1000000" step="0.5" value="${Number(record.maxMark)||5}" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-bold"></div><div><label class="block text-[10px] font-black mb-1">تاريخ الدرجة</label><input id="daily-grade-edit-date" type="date" value="${escapeHtml(record.date || '')}" class="w-full bg-slate-50 border rounded-xl p-3 text-sm font-bold"></div></div>`, 'edit_daily_grade');
             const markInput = document.getElementById('daily-grade-edit-mark');
             const maxInput = document.getElementById('daily-grade-edit-max');
-            if (markInput && maxInput) { markInput.max = maxInput.value; maxInput.onchange = () => { markInput.max = maxInput.value; }; }
+            if (markInput && maxInput) { markInput.max = maxInput.value; maxInput.oninput = () => { markInput.max = maxInput.value; }; }
         }
 
         function saveEditedDailyGrade() {
@@ -6591,9 +6701,10 @@
             if (!context) { showToast('تعذر تحديد الدرجة المراد تعديلها', 'error'); return; }
             const record = context.recordId ? getDailyGradeById(context.recordId) : getDailyGradeRecord(context.studentId, context.term, context.month);
             const markText = String(document.getElementById('daily-grade-edit-mark')?.value ?? '').trim();
-            const maxMark = Number(document.getElementById('daily-grade-edit-max')?.value || 5);
+            const maxMark = Number(document.getElementById('daily-grade-edit-max')?.value ?? record?.maxMark ?? 5);
             const date = String(document.getElementById('daily-grade-edit-date')?.value || '').trim();
             if (!record) { showToast('لم تعد الدرجة موجودة في السجل', 'error'); closeModal(); return; }
+            if (!Number.isFinite(maxMark) || maxMark <= 0 || maxMark > 1000000) { showToast('أدخل درجة قصوى صحيحة أكبر من صفر', 'error'); return; }
             if (markText === '' || !Number.isFinite(Number(markText)) || Number(markText) < 0 || Number(markText) > maxMark) { showToast(`أدخل درجة من 0 إلى ${maxMark}`, 'error'); return; }
             const st = appState.students.find(s => String(s.id) === String(record.studentId));
             record.mark = Number(markText); record.maxMark = maxMark; record.date = date || record.date || new Date().toISOString().slice(0, 10);
