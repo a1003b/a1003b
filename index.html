@@ -64,6 +64,14 @@
             background: #cbd5e1;
             border-radius: 10px;
         }
+
+        /* منع التكبير التلقائي في Safari على iPhone عند التركيز على الحقول.
+           لا نعطل تكبير الصفحة يدوياً حفاظاً على إمكانية الوصول. */
+        @supports (-webkit-touch-callout: none) {
+            input, select, textarea {
+                font-size: 16px !important;
+            }
+        }
         
         /* Official Professional Printable Sheet Styling */
         @media print {
@@ -3505,11 +3513,8 @@
             // يجب فتح النافذة مباشرة داخل حدث النقر حتى يسمح Safari بها.
             let printWindow = null;
             try { printWindow = window.open('about:blank', '_blank'); } catch (e) {}
-            if (!printWindow) {
-                showToast('تعذر فتح نافذة الطباعة. اسمح بفتح النوافذ المنبثقة ثم أعد المحاولة.', 'error');
-                try { window.print(); } catch (e) {}
-                return;
-            }
+            // بعض إصدارات iOS في وضع الشاشة الرئيسية تمنع النوافذ المنبثقة.
+            // سنجهز مستند الطباعة أولاً، ثم نستخدم نفس الصفحة كمسار احتياطي.
 
             const title = document.getElementById('modal-title')?.textContent || 'تقرير مدرسي';
             const safeTitle = String(title).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -3557,26 +3562,28 @@ body{display:block!important;margin:0!important;padding:14px!important;direction
 <div id="modal-body">${reportMarkup}</div>
 </main>
 <script>
-(function(){
- function startPrint(){setTimeout(function(){try{window.focus();window.print();}catch(e){}},650);}
- window.addEventListener('load',function(){
-   if(document.fonts && document.fonts.ready){document.fonts.ready.then(startPrint).catch(startPrint);}
-   else startPrint();
- },{once:true});
-})();
+// لا نستدعي print تلقائياً بعد مؤقت؛ iOS يعتبر ذلك خارج إيماءة المستخدم
+// وقد يمنع نافذة الطباعة. يضغط المستخدم الزر الظاهر مباشرة.
 <\/script>
 </body>
 </html>`;
 
             try {
-                printWindow.document.open();
-                printWindow.document.write(printableDocument);
-                printWindow.document.close();
-                try { printWindow.focus(); } catch (e) {}
+                if (printWindow) {
+                    printWindow.document.open();
+                    printWindow.document.write(printableDocument);
+                    printWindow.document.close();
+                    try { printWindow.focus(); } catch (e) {}
+                } else {
+                    // بديل موثوق عند تشغيل التطبيق من أيقونة الشاشة الرئيسية.
+                    // زر الطباعة داخل المستند سيعمل ضمن نقرة مباشرة من المستخدم.
+                    const printBlob = new Blob([printableDocument], { type: 'text/html;charset=utf-8' });
+                    const printUrl = URL.createObjectURL(printBlob);
+                    window.location.assign(printUrl);
+                }
             } catch (e) {
-                try { printWindow.close(); } catch (closeError) {}
-                showToast('تعذر تجهيز نسخة الطباعة. حاول فتح التقرير في Safari.', 'error');
-                try { window.print(); } catch (printError) {}
+                try { if (printWindow) printWindow.close(); } catch (closeError) {}
+                showToast('تعذر تجهيز نسخة الطباعة. أعد المحاولة من Safari.', 'error');
             }
         }
 
